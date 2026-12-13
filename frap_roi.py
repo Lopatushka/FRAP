@@ -1,3 +1,22 @@
+"""
+FRAP ROI measurement script for Fiji (Jython).
+
+Run from the Fiji Script Editor (language: Python) with a FRAP time series
+open. Bio-Formats "split channels" imports are supported: the script keeps the
+channel window named "... - C=1" and closes the other channels of that file.
+
+Workflow
+--------
+1. Picks the channel to measure (see CHANNEL_TAG / MEASURE_CHANNEL below).
+2. Auto-adjusts brightness/contrast (display only, pixel values unchanged).
+3. Asks you to draw ROIs and add them to the ROI Manager (if it is empty).
+4. Asks for an output folder.
+5. Measures the mean intensity of every ROI in every time frame.
+6. Saves <image name>.csv (Time + one column per ROI) and
+   <image name>_ROIs.zip (the ROIs), then clears the ROI Manager and closes
+   the image.
+"""
+
 from ij import IJ, WindowManager
 from ij.plugin.frame import RoiManager
 from ij.measure import ResultsTable
@@ -5,165 +24,272 @@ from ij.measure import Measurements
 from ij.gui import NonBlockingGenericDialog
 import os
 
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+# Time between frames, as (frame_limit, interval_in_seconds) rules.
+# A frame n uses the interval of the first rule with n < frame_limit; that
+# interval is the gap between frame n-1 and frame n.
+# Here: frames 1-36 come every 0.659 s, frame 37 onwards every 5 s.
+# The last rule must use float("inf") so every frame gets a time.
+# Set to None to write the frame number as "Time" instead.
+TIME_FACTORS = [(37, 0.659), (float("inf"), 5)]
+
+# Bio-Formats split-channel windows end with " - C=<index>" (index from 0).
+# "1" is the second channel of the file.
+CHANNEL_TAG = "1"
+
+# Channel to measure (1-based) when the image was NOT split into channels.
+# 2 is the same channel as CHANNEL_TAG "1" above.
+MEASURE_CHANNEL = 2
+
+# Text Bio-Formats puts between the file name and the channel index.
+SPLIT_MARK = " - C="
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
 def get_rm():
-    rm = RoiManager.getInstance() 
+    """Return the open ROI Manager, opening a new one if needed."""
+    rm = RoiManager.getInstance()
     if rm is None:
         rm = RoiManager()
     rm.setVisible(True)
     return rm
 
-def safe_name(s):
-    return s.split(".")[0].strip()
+
+def safe_name(title):
+    """
+    Turn an image title into a base name for the output files.
+
+    "cell_1.5h.czi - C=1" -> "cell_1.5h"
+    Only the channel suffix and the last extension are removed, so dots
+    inside the name are kept.
+    """
+    base = title.split(SPLIT_MARK)[0].strip()
+    root, ext = os.path.splitext(base)
+    return root if ext else base
+
 
 def close_image(imp):
+    """Close an image without the 'Save changes?' prompt."""
     imp.changes = False
     imp.close()
 
-def measure_rois(imp, rois, time_factors = None):
+
+def select_channel_image(imp):
     """
-    Measure mean intensity of multiple ROIs over time.
+    Return (image_to_measure, channel_index) and close unused channels.
+
+    - Split-channel image ("name - C=0", "name - C=1", ...): keeps the window
+      "name - C=<CHANNEL_TAG>", closes the other channels of the same file and
+      measures channel 1 of that window. Images from other files stay open.
+    - Not split: uses the image as it is and measures MEASURE_CHANNEL
+      (or channel 1 if the image has only one channel).
+
+    Returns (None, None) if the wanted channel window is not open.
+    """
+    title = imp.getTitle()
+
+    if SPLIT_MARK not in title:
+        channel = MEASURE_CHANNEL if imp.getNChannels() >= MEASURE_CHANNEL else 1
+        return imp, channel
+
+    prefix = title.rsplit(SPLIT_MARK, 1)[0]
+    target = None
+    siblings = []
+    for img_id in WindowManager.getIDList() or []:
+        other = WindowManager.getImage(img_id)
+        other_title = other.getTitle()
+        if SPLIT_MARK not in other_title:
+            continue
+        other_prefix, other_tag = other_title.rsplit(SPLIT_MARK, 1)
+        if other_prefix != prefix:
+            continue  # a channel of a different file: leave it alone
+        if other_tag.strip() == CHANNEL_TAG:
+            target = other
+        else:
+            siblings.append(other)
+
+    if target is None:
+        return None, None
+
+    for other in siblings:
+        close_image(other)
+    return target, 1
+
+
+def frame_interval(n, time_factors):
+    """Seconds between frame n-1 and frame n, from the time_factors rules."""
+    for limit, sec in time_factors:
+        if n < limit:
+            return sec
+    raise ValueError(
+        "No time rule covers frame %d: end TIME_FACTORS with "
+        "(float('inf'), seconds)." % n)
+
+
+def unique_roi_names(rois):
+    """
+    Column name for each ROI: its ROI Manager name, or ROI_01, ROI_02, ...
+    if it has none. Repeated names get _2, _3, ... so no column is
+    overwritten.
+    """
+    names = []
+    seen = {}
+    for i, roi in enumerate(rois):
+        name = roi.getName()
+        if name is None or name.strip() == "":
+            name = "ROI_%02d" % (i + 1)
+        if name in seen:
+            seen[name] += 1
+            name = "%s_%d" % (name, seen[name])
+        else:
+            seen[name] = 1
+        names.append(name)
+    return names
+
+
+# ---------------------------------------------------------------------------
+# Measurement
+# ---------------------------------------------------------------------------
+
+def measure_rois(imp, rois, time_factors=None, channel=1):
+    """
+    Measure the mean intensity of each ROI in every time frame.
 
     Parameters
     ----------
     imp : ImagePlus
-        A single-channel ImagePlus object (can be a time series stack).
-        Assumes channel=1 and Z=1 are used for measurement.
-
+        Time series to measure. Only Z slice 1 is measured. If the stack
+        has no frames but several slices (time stored as Z), the slices are
+        treated as time points.
     rois : list of Roi
-        List of ROI objects to measure.
+        ROIs to measure, e.g. from the ROI Manager.
+    time_factors : list of (frame_limit, seconds) or None
+        Frame-interval rules, see TIME_FACTORS. Frame 1 is written at the
+        first interval (e.g. 0.659 s), not at 0. None writes frame numbers.
+    channel : int
+        Channel to measure, 1-based.
 
-    time_factors : list of tuples or None
-        Defines variable time intervals between frames.
-
-        Each tuple must be:
-            (max_frame_number, frame_interval_seconds)
-
-        Meaning:
-        - max_frame_number : int or float("inf")
-            Upper frame limit (1-based indexing).
-        - frame_interval_seconds : float
-            Time interval in seconds between consecutive frames
-            up to that frame limit.
-
-        Example:
-            [(50, 0.133), (float("inf"), 5)]
-
-        Interpretation:
-            Frames 1–49   → interval = 0.133 sec
-            Frames ≥50    → interval = 5 sec
-
-        The first tuple where current_frame < max_frame_number
-        determines the interval used.
-
-        If None:
-            Frame number is used directly as "Time".
+    Returns
+    -------
+    ResultsTable with a "Time" column and one column per ROI.
     """
-    
     nframes = imp.getNFrames()
-    #nZ = single_ch_imp.getNSlices()
-    rt = ResultsTable()
+    time_in_slices = False
+    if nframes == 1 and imp.getNSlices() > 1:
+        # Time series stored as Z slices (no frame dimension set)
+        nframes = imp.getNSlices()
+        time_in_slices = True
 
-    # Loop over time
-    time = 0
+    # Fail before measuring if the time rules do not cover the last frame
+    if time_factors:
+        frame_interval(nframes, time_factors)
+
+    names = unique_roi_names(rois)
+    rt = ResultsTable()
+    time = 0.0
+
     for n in range(1, nframes + 1):
-        # If Z exists, measure on the current Z (default slice) OR do a projection first.
-        # Here: measure on the current Z slice (usually Z=1). Adjust below if you want something else.
-        z = 1
-        imp.setPosition(1, z, n)  # (channel=1, slice=z, frame=t)
+        # setPosition(channel, slice, frame)
+        if time_in_slices:
+            imp.setPosition(channel, n, 1)
+        else:
+            imp.setPosition(channel, 1, n)
+
         rt.incrementCounter()
         if time_factors:
-            for nframe, sec in time_factors:
-                if n < nframe:
-                    time += sec
-                    rt.addValue("Time", time)
-                    break
-                else:
-                    continue       
+            time += frame_interval(n, time_factors)
+            rt.addValue("Time", time)
         else:
             rt.addValue("Time", n)
 
-        for i, roi in enumerate(rois):
-            roi_name = roi.getName()
-            if roi_name is None or roi_name.strip() == "":
-                roi_name = "ROI_%02d" % (i + 1)
-
+        for roi, name in zip(rois, names):
             imp.setRoi(roi)
-
-            # imp.getStatistics applies the ROI shape mask, not just its bounding box
+            # imp.getStatistics uses the ROI's shape (mask), so oval and
+            # freehand ROIs are measured exactly, not as their bounding box.
             stats = imp.getStatistics(Measurements.MEAN)
-
-            rt.addValue(roi_name, stats.mean)
+            rt.addValue(name, stats.mean)
 
     imp.killRoi()
     return rt
-    
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
 def main():
-    # Load image and process its title
-    imp = IJ.getImage()
+    # Active image. WindowManager returns None if nothing is open
+    # (IJ.getImage() would abort with its own message instead).
+    imp = WindowManager.getCurrentImage()
     if imp is None:
         IJ.error("No image open.")
         return
-    img_title = imp.getTitle()
-    safe_title = safe_name(img_title)
 
-    # Keep only image from the channel #2
-    ids = WindowManager.getIDList()
-    if ids is not None:
-        for img_id in ids:
-            imp = WindowManager.getImage(img_id)
-            if "C=1" not in imp.getTitle():
-                close_image(imp)
+    # Output files are named after the file, without channel suffix/extension
+    safe_title = safe_name(imp.getTitle())
 
-    # Automatically adjust brightness/contrast (display only)
-    imp = IJ.getImage()
-    imp.getProcessor().resetMinAndMax()   # reset first
+    # Keep only the channel to measure
+    imp, channel = select_channel_image(imp)
+    if imp is None:
+        IJ.error("Channel window '...%sC=%s' is not open." % (SPLIT_MARK, CHANNEL_TAG))
+        return
+    imp.getWindow().toFront()
+
+    # Auto brightness/contrast: changes the display only, not pixel values
+    imp.setC(channel)
+    imp.getProcessor().resetMinAndMax()
     IJ.run(imp, "Enhance Contrast", "saturated=0.35")
     imp.updateAndDraw()
 
-    # Run ROI manager
+    # ROIs: use those already in the ROI Manager, or wait for the user
     rm = get_rm()
     rois = rm.getRoisAsArray()
     if rois is None or len(rois) == 0:
         gd = NonBlockingGenericDialog("ROI Manager is empty")
         gd.addMessage(
-        "Draw ROI(s) on the image, then click 'Add' in ROI Manager.\n"
-        "When finished, click OK here to continue."
+            "Draw ROI(s) on the image, then click 'Add' in ROI Manager.\n"
+            "When finished, click OK here to continue."
         )
-        gd.showDialog()   # non-blocking UI still works
+        gd.showDialog()  # non-blocking: the image and ROI Manager stay usable
         if gd.wasCanceled():
             IJ.error("Canceled. Stopping.")
             return
-        
-    # re-fetch after user interaction
-    rois = rm.getRoisAsArray()
+        rois = rm.getRoisAsArray()  # re-read after the user added ROIs
 
-    # still empty -> now it's a real stop
     if rois is None or len(rois) == 0:
         IJ.error("Still no ROIs in ROI Manager. Stopping.")
         return
 
-    # Ask which channel is your fluorophore + where to save
+    # Where to save the CSV and ROI zip
     output_dir = IJ.getDirectory("Choose a directory to save data")
     if output_dir is None:
         IJ.error("No output directory selected!")
         return
 
-    # Measure Mean internsity over time for the ROIs in ROI manager
-    data = measure_rois(imp,
-                        rois,
-                        time_factors = [(37, 0.659), (float("inf"), 5)])
+    # Mean intensity over time for every ROI
+    try:
+        data = measure_rois(imp, rois, time_factors=TIME_FACTORS, channel=channel)
+    except ValueError as e:
+        IJ.error(str(e))
+        return
 
-    # Save results in .CSV file
+    # Save results: <name>.csv
     data_path = os.path.join(output_dir, safe_title + ".csv")
     data.save(data_path)
 
-    # Save ROIs
+    # Save ROIs: <name>_ROIs.zip, then empty the ROI Manager for the next image
     zip_path = os.path.join(output_dir, safe_title + "_ROIs.zip")
     rm.runCommand("Save", zip_path)
-    rm.reset() # clean ROI manager
+    rm.reset()
 
-    #IJ.log("Saved ROI mean intensities and ROIs.zip to: " + output_dir)
+    IJ.log("Saved %s and %s" % (data_path, zip_path))
     close_image(imp)
 
-main()
 
+main()
