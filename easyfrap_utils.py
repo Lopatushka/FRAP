@@ -648,7 +648,8 @@ def cell_tests(df, metrics, reference, p_adjust="holm"):
 
 
 def expression_correlation(df, metrics, expr_col="nucleus_mfi"):
-    """Spearman rho (and p) of each metric with expression level, per condition."""
+    """Spearman rho (and p) of each metric with `expr_col` (default: expression
+    level), per condition."""
     rows = []
     for metric in metrics:
         for cond, g in df.groupby("condition", observed=True):
@@ -1385,9 +1386,11 @@ def plot_sample_fits(curves, results, condition, replicate, normalization="fulls
     return fig
 
 
-def plot_expression_scatter(df, metrics, expr_col="nucleus_mfi", names=None, labels=None):
-    """Each metric vs expression level (pre-bleach nuclear intensity), one
-    colour per condition, Spearman rho per condition in the legend."""
+def plot_expression_scatter(df, metrics, expr_col="nucleus_mfi", names=None, labels=None,
+                            xlabel="Pre-bleach nuclear intensity (a.u.)", x_line=None):
+    """Each metric vs `expr_col` (default: expression level, the pre-bleach
+    nuclear intensity), one colour per condition, Spearman rho per condition
+    in the legend. `x_line`: x of a dashed vertical guide (e.g. a QC threshold)."""
     labels = labels or {}
     conditions = [c for c in df["condition"].cat.categories if (df["condition"] == c).any()]
     pal = condition_palette(conditions)
@@ -1400,7 +1403,9 @@ def plot_expression_scatter(df, metrics, expr_col="nucleus_mfi", names=None, lab
                 rho = stats.spearmanr(g[expr_col], g[metric]).statistic if len(g) >= 5 else np.nan
                 ax.scatter(g[expr_col], g[metric], s=14, color=pal[cond], alpha=0.75,
                            linewidths=0, label=f"{cond}  ρ = {rho:.2f}")
-            ax.set_xlabel("Pre-bleach nuclear intensity (a.u.)")
+            if x_line is not None:
+                ax.axvline(x_line, color="0.4", lw=0.8, ls="--", zorder=0)
+            ax.set_xlabel(xlabel)
             ax.set_ylabel(labels.get(metric, ""))
             ax.set_title(pretty(metric, names), pad=10 + 13 * int(np.ceil(len(conditions) / 2)))
             # legend above the panel, never on the data

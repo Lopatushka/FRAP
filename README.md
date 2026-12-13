@@ -241,9 +241,10 @@ Saved in `OUTPUT_DIR`:
 | `tests.csv` | Each condition vs the reference: fold change, CI, `p_raw`, `p_adj` |
 | `friedman.csv` | Friedman test per metric (≥ 2 replicates only) |
 | `replicate_means.csv` | The values the replicate-level tests use |
+| `bleaching_depth_correlation.csv` | Spearman ρ of mobile fraction and T-half with bleaching depth, per condition |
 | `expression_correlation.csv` | Spearman ρ of mobile fraction and T-half with expression, per condition |
 | `analysis_parameters.toml` | Every parameter and sample of the run |
-| `figures/` | `qc_superplots`, `mean_recovery_curves` (+ `_zoom`), `superplots_mobile_fraction_t_half`, `fold_changes`, `expression_superplot`, `expression_correlation` — PDF + PNG |
+| `figures/` | `qc_superplots`, `mean_recovery_curves` (+ `_zoom`), `superplots_mobile_fraction_t_half`, `fold_changes`, `bleaching_depth_correlation`, `expression_superplot`, `expression_correlation` — PDF + PNG |
 | `fits/` | `<condition>_rep<replicate>/<cell>.png`: the fit of every cell, with a zoom on the fast phase, residuals and its parameters; `sample_<condition>_rep<replicate>.pdf/.png`: the fits of all cells of one sample on one graph, with the mean ± SD and the fit of the mean; `overview_<condition>_rep<replicate>.png`: grid of all cells of one sample |
 
 ### Measured features
