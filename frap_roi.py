@@ -9,10 +9,19 @@ Workflow
 --------
 1. Picks the channel to measure (see CHANNEL_TAG / MEASURE_CHANNEL below).
 2. Auto-adjusts brightness/contrast (display only, pixel values unchanged).
-3. Asks you to draw ROIs and add them to the ROI Manager (if it is empty).
+3. Asks you to draw 3 ROIs, one at a time, in this order:
+     1. Bleached   - the region hit by the bleach laser
+     2. Unbleached - you draw the WHOLE NUCLEUS; the script subtracts the
+                     bleached ROI from it, so this ROI is the nucleus
+                     without the bleached spot
+     3. Background - a region outside the cell
+   If the ROI Manager already holds exactly 3 ROIs (e.g. loaded from a saved
+   _ROIs.zip), you can reuse them; they are taken in ROI Manager order and
+   the bleached ROI is subtracted from the 2nd one (no effect if it was
+   already subtracted).
 4. Asks for an output folder.
 5. Measures the mean intensity of every ROI in every time frame.
-6. Saves <image name>.csv (Time + one column per ROI) and
+6. Saves <image name>.csv (Time, Bleached, Unbleached, Background) and
    <image name>_ROIs.zip (the ROIs), then clears the ROI Manager and closes
    the image.
 """
@@ -21,7 +30,7 @@ from ij import IJ, WindowManager
 from ij.plugin.frame import RoiManager
 from ij.measure import ResultsTable
 from ij.measure import Measurements
-from ij.gui import NonBlockingGenericDialog
+from ij.gui import NonBlockingGenericDialog, ShapeRoi
 import os
 
 # ---------------------------------------------------------------------------
@@ -46,6 +55,16 @@ MEASURE_CHANNEL = 2
 
 # Text Bio-Formats puts between the file name and the channel index.
 SPLIT_MARK = " - C="
+
+# The 3 ROIs, in the order they are asked for and written to the CSV
+# (the same order EasyFRAP expects: ROI1 bleached, ROI2 reference,
+# ROI3 background). Each entry: (column name, hint shown in the dialog).
+ROI_SPECS = [
+    ("Bleached",   "the region that was bleached"),
+    ("Unbleached", "outline the WHOLE NUCLEUS, including the bleached spot.\n"
+                   "The bleached ROI is subtracted automatically"),
+    ("Background", "a background region outside the cell"),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -132,32 +151,150 @@ def frame_interval(n, time_factors):
         "(float('inf'), seconds)." % n)
 
 
-def unique_roi_names(rois):
+def ask_yes_no(title, message, yes_label, no_label):
     """
-    Column name for each ROI: its ROI Manager name, or ROI_01, ROI_02, ...
-    if it has none. Repeated names get _2, _3, ... so no column is
-    overwritten.
+    Show a non-blocking Yes/No/Cancel dialog.
+    Returns True (yes), False (no) or None (cancel).
     """
-    names = []
-    seen = {}
-    for i, roi in enumerate(rois):
-        name = roi.getName()
-        if name is None or name.strip() == "":
-            name = "ROI_%02d" % (i + 1)
-        if name in seen:
-            seen[name] += 1
-            name = "%s_%d" % (name, seen[name])
-        else:
-            seen[name] = 1
-        names.append(name)
-    return names
+    gd = NonBlockingGenericDialog(title)
+    gd.addMessage(message)
+    gd.enableYesNoCancel(yes_label, no_label)
+    gd.showDialog()
+    if gd.wasCanceled():
+        return None
+    return gd.wasOKed()
+
+
+def draw_roi(imp, step, label, hint):
+    """
+    Ask the user to draw one area ROI on imp and return a copy of it.
+    Repeats until an area ROI is drawn. Returns None if the user cancels.
+    """
+    n = len(ROI_SPECS)
+    while True:
+        imp.killRoi()  # start each step with an empty selection
+        gd = NonBlockingGenericDialog("ROI %d of %d: %s" % (step, n, label))
+        gd.addMessage(
+            "Draw the %s ROI: %s.\n"
+            "Use a rectangle, oval, polygon or freehand tool,\n"
+            "then click OK." % (label.upper(), hint)
+        )
+        gd.showDialog()  # non-blocking: you can draw while it is open
+        if gd.wasCanceled():
+            return None
+
+        roi = imp.getRoi()
+        if roi is not None and roi.isArea():
+            roi = roi.clone()  # keep it safe from the next killRoi()
+            roi.setName(label)
+            return roi
+        IJ.showMessage("No ROI drawn",
+                       "Please draw an area ROI on the image before clicking OK.")
+
+
+def pixel_count(roi):
+    """Number of pixels inside a ROI (0 if the ROI is empty)."""
+    try:
+        return len(roi.getContainedPoints())
+    except Exception:
+        return 0
+
+
+def subtract_roi(outer, inner):
+    """
+    Return outer minus inner as a new ROI (e.g. nucleus minus bleached spot),
+    or None if they do not overlap or nothing of outer is left.
+
+    ShapeRoi's 'and'/'not' are Python keywords, hence getattr. Both methods
+    change the ShapeRoi they are called on, so fresh copies are used.
+    """
+    overlap = getattr(ShapeRoi(outer.clone()), "and")(ShapeRoi(inner.clone()))
+    if pixel_count(overlap) == 0:
+        return None
+    rest = getattr(ShapeRoi(outer.clone()), "not")(ShapeRoi(inner.clone()))
+    if pixel_count(rest) == 0:
+        return None
+    return rest
+
+
+def get_three_rois(imp, rm):
+    """
+    Return the 3 ROIs [bleached, unbleached, background], or None if the
+    user cancels.
+
+    The unbleached ROI is the nucleus the user outlines minus the bleached
+    ROI. The final ROIs are put in the ROI Manager, named after ROI_SPECS,
+    so the saved _ROIs.zip has the same names and order as the CSV.
+    """
+    labels = [label for label, hint in ROI_SPECS]
+    existing = rm.getRoisAsArray()
+    count = 0 if existing is None else len(existing)
+    rois = None
+
+    if count == len(ROI_SPECS):
+        answer = ask_yes_no(
+            "Use ROIs from ROI Manager?",
+            "The ROI Manager already has %d ROIs.\n"
+            "Use them in this order?\n  %s\n"
+            "(the bleached ROI is subtracted from the 2nd one)\n\n"
+            "'Draw new' clears the ROI Manager." % (count, "\n  ".join(
+                "%d. %s" % (i + 1, l) for i, l in enumerate(labels))),
+            "Use them", "Draw new")
+        if answer is None:
+            return None
+        if answer:
+            bleached, nucleus, background = [r.clone() for r in existing]
+            unbleached = subtract_roi(nucleus, bleached)
+            if unbleached is None:
+                IJ.error("ROI 2 does not overlap the bleached ROI (ROI 1), "
+                         "or lies entirely inside it.\n"
+                         "Check the ROI order in the ROI Manager.")
+                return None
+            rois = [bleached, unbleached, background]
+
+    elif count > 0:
+        answer = ask_yes_no(
+            "Clear ROI Manager?",
+            "The ROI Manager has %d ROI(s), but this script needs exactly %d.\n"
+            "Clear it and draw the ROIs one by one?" % (count, len(ROI_SPECS)),
+            "Clear and draw", "Stop")
+        if not answer:
+            return None
+
+    if rois is None:
+        # Draw the ROIs one by one
+        rois = []
+        for step, (label, hint) in enumerate(ROI_SPECS, 1):
+            while True:
+                roi = draw_roi(imp, step, label, hint)
+                if roi is None:
+                    return None
+                if step != 2:
+                    break
+                # Step 2: the user outlined the nucleus; remove the bleached spot
+                roi = subtract_roi(roi, rois[0])
+                if roi is not None:
+                    break
+                IJ.showMessage(
+                    "Nucleus ROI does not fit",
+                    "The nucleus ROI must contain the bleached ROI and be\n"
+                    "larger than it. Please draw the whole nucleus again.")
+            rois.append(roi)
+
+    # Name the ROIs and put exactly these 3 in the ROI Manager
+    imp.killRoi()
+    rm.reset()
+    for roi, label in zip(rois, labels):
+        roi.setName(label)
+        rm.addRoi(roi)
+    return rois
 
 
 # ---------------------------------------------------------------------------
 # Measurement
 # ---------------------------------------------------------------------------
 
-def measure_rois(imp, rois, time_factors=None, channel=1):
+def measure_rois(imp, rois, names, time_factors=None, channel=1):
     """
     Measure the mean intensity of each ROI in every time frame.
 
@@ -169,6 +306,8 @@ def measure_rois(imp, rois, time_factors=None, channel=1):
         treated as time points.
     rois : list of Roi
         ROIs to measure, e.g. from the ROI Manager.
+    names : list of str
+        Column name for each ROI, same order as rois.
     time_factors : list of (frame_limit, seconds) or None
         Frame-interval rules, see TIME_FACTORS. Frame 1 is written at the
         first interval (e.g. 0.659 s), not at 0. None writes frame numbers.
@@ -177,7 +316,8 @@ def measure_rois(imp, rois, time_factors=None, channel=1):
 
     Returns
     -------
-    ResultsTable with a "Time" column and one column per ROI.
+    ResultsTable with a "Time" column and one column per ROI, in the
+    order of rois.
     """
     nframes = imp.getNFrames()
     time_in_slices = False
@@ -190,7 +330,6 @@ def measure_rois(imp, rois, time_factors=None, channel=1):
     if time_factors:
         frame_interval(nframes, time_factors)
 
-    names = unique_roi_names(rois)
     rt = ResultsTable()
     time = 0.0
 
@@ -247,24 +386,13 @@ def main():
     IJ.run(imp, "Enhance Contrast", "saturated=0.35")
     imp.updateAndDraw()
 
-    # ROIs: use those already in the ROI Manager, or wait for the user
+    # The 3 ROIs: bleached, unbleached, background (asked one by one)
     rm = get_rm()
-    rois = rm.getRoisAsArray()
-    if rois is None or len(rois) == 0:
-        gd = NonBlockingGenericDialog("ROI Manager is empty")
-        gd.addMessage(
-            "Draw ROI(s) on the image, then click 'Add' in ROI Manager.\n"
-            "When finished, click OK here to continue."
-        )
-        gd.showDialog()  # non-blocking: the image and ROI Manager stay usable
-        if gd.wasCanceled():
-            IJ.error("Canceled. Stopping.")
-            return
-        rois = rm.getRoisAsArray()  # re-read after the user added ROIs
-
-    if rois is None or len(rois) == 0:
-        IJ.error("Still no ROIs in ROI Manager. Stopping.")
+    rois = get_three_rois(imp, rm)
+    if rois is None:
+        IJ.log("FRAP ROI: canceled, nothing saved.")
         return
+    names = [label for label, hint in ROI_SPECS]
 
     # Where to save the CSV and ROI zip
     output_dir = IJ.getDirectory("Choose a directory to save data")
@@ -274,7 +402,8 @@ def main():
 
     # Mean intensity over time for every ROI
     try:
-        data = measure_rois(imp, rois, time_factors=TIME_FACTORS, channel=channel)
+        data = measure_rois(imp, rois, names,
+                            time_factors=TIME_FACTORS, channel=channel)
     except ValueError as e:
         IJ.error(str(e))
         return
