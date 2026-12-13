@@ -11,14 +11,14 @@ Workflow
 2. Auto-adjusts brightness/contrast (display only, pixel values unchanged).
 3. Asks you to draw 3 ROIs, one at a time, in this order:
      1. Bleached   - the region hit by the bleach laser
-     2. Unbleached - you draw the WHOLE NUCLEUS; the script subtracts the
-                     bleached ROI from it, so this ROI is the nucleus
-                     without the bleached spot
+     2. Unbleached - you draw the WHOLE NUCLEUS. A dialog first asks whether
+                     the bleached spot belongs in this ROI:
+                       - yes: Unbleached = whole nucleus
+                       - no:  Unbleached = nucleus minus the bleached ROI
      3. Background - a region outside the cell
    If the ROI Manager already holds exactly 3 ROIs (e.g. loaded from a saved
    _ROIs.zip), you can reuse them; they are taken in ROI Manager order and
-   the bleached ROI is subtracted from the 2nd one (no effect if it was
-   already subtracted).
+   the 2nd one is adjusted the same way (spot added back or cut out).
 4. Asks for an output folder.
 5. Measures the mean intensity of every ROI in every time frame.
 6. Saves <image name>.csv (Time, Bleached, Unbleached, Background) and
@@ -26,11 +26,11 @@ Workflow
    the image.
 """
 
-from ij import IJ, WindowManager
+from ij import IJ, WindowManager, Prefs
 from ij.plugin.frame import RoiManager
 from ij.measure import ResultsTable
 from ij.measure import Measurements
-from ij.gui import NonBlockingGenericDialog, ShapeRoi
+from ij.gui import GenericDialog, NonBlockingGenericDialog, ShapeRoi
 import os
 
 # ---------------------------------------------------------------------------
@@ -56,13 +56,18 @@ MEASURE_CHANNEL = 2
 # Text Bio-Formats puts between the file name and the channel index.
 SPLIT_MARK = " - C="
 
+# Default answer to "include the bleached spot in the Unbleached ROI?".
+# The answer you give in the dialog is remembered for the next run
+# (stored in Fiji's IJ_Prefs.txt under PREFS_KEY).
+INCLUDE_SPOT_DEFAULT = False
+PREFS_KEY = "frap_roi.include_spot"
+
 # The 3 ROIs, in the order they are asked for and written to the CSV
 # (the same order EasyFRAP expects: ROI1 bleached, ROI2 reference,
 # ROI3 background). Each entry: (column name, hint shown in the dialog).
 ROI_SPECS = [
     ("Bleached",   "the region that was bleached"),
-    ("Unbleached", "outline the WHOLE NUCLEUS, including the bleached spot.\n"
-                   "The bleached ROI is subtracted automatically"),
+    ("Unbleached", "outline the WHOLE NUCLEUS, including the bleached spot"),
     ("Background", "a background region outside the cell"),
 ]
 
@@ -192,6 +197,29 @@ def draw_roi(imp, step, label, hint):
                        "Please draw an area ROI on the image before clicking OK.")
 
 
+def ask_include_spot():
+    """
+    Ask whether the Unbleached ROI should include the bleached spot.
+    Returns True/False, or None if the user cancels. The answer is
+    remembered for the next run.
+    """
+    last = Prefs.get(PREFS_KEY, "true" if INCLUDE_SPOT_DEFAULT else "false")
+    gd = GenericDialog("Unbleached ROI")
+    gd.addMessage(
+        "For the Unbleached ROI you will outline the whole nucleus.\n"
+        "Should it include the bleached spot?\n"
+        "  ticked:    Unbleached = whole nucleus\n"
+        "  unticked: Unbleached = nucleus minus the bleached ROI")
+    gd.addCheckbox("Include bleached spot in Unbleached ROI", last == "true")
+    gd.showDialog()
+    if gd.wasCanceled():
+        return None
+    include = gd.getNextBoolean()
+    Prefs.set(PREFS_KEY, "true" if include else "false")
+    Prefs.savePreferences()
+    return include
+
+
 def pixel_count(roi):
     """Number of pixels inside a ROI (0 if the ROI is empty)."""
     try:
@@ -200,30 +228,41 @@ def pixel_count(roi):
         return 0
 
 
-def subtract_roi(outer, inner):
+def make_unbleached(nucleus, bleached, include_spot):
     """
-    Return outer minus inner as a new ROI (e.g. nucleus minus bleached spot),
-    or None if they do not overlap or nothing of outer is left.
+    Build the Unbleached ROI from the nucleus outline and the bleached ROI.
 
-    ShapeRoi's 'and'/'not' are Python keywords, hence getattr. Both methods
+    include_spot True  -> nucleus + bleached spot (the whole nucleus; also
+                          restores the spot in a nucleus saved without it)
+    include_spot False -> nucleus minus the bleached spot
+
+    Returns None if the two ROIs do not overlap, or if nothing is left after
+    cutting out the spot.
+
+    ShapeRoi's 'and'/'or'/'not' are Python keywords, hence getattr. They
     change the ShapeRoi they are called on, so fresh copies are used.
     """
-    overlap = getattr(ShapeRoi(outer.clone()), "and")(ShapeRoi(inner.clone()))
+    def shape(roi):
+        return ShapeRoi(roi.clone())
+
+    overlap = getattr(shape(nucleus), "and")(shape(bleached))
     if pixel_count(overlap) == 0:
         return None
-    rest = getattr(ShapeRoi(outer.clone()), "not")(ShapeRoi(inner.clone()))
+    if include_spot:
+        return getattr(shape(nucleus), "or")(shape(bleached))
+    rest = getattr(shape(nucleus), "not")(shape(bleached))
     if pixel_count(rest) == 0:
         return None
     return rest
 
 
-def get_three_rois(imp, rm):
+def get_three_rois(imp, rm, include_spot):
     """
     Return the 3 ROIs [bleached, unbleached, background], or None if the
     user cancels.
 
-    The unbleached ROI is the nucleus the user outlines minus the bleached
-    ROI. The final ROIs are put in the ROI Manager, named after ROI_SPECS,
+    The unbleached ROI is built from the nucleus the user outlines, with the
+    bleached spot included or cut out (include_spot, see make_unbleached). The final ROIs are put in the ROI Manager, named after ROI_SPECS,
     so the saved _ROIs.zip has the same names and order as the CSV.
     """
     labels = [label for label, hint in ROI_SPECS]
@@ -236,18 +275,21 @@ def get_three_rois(imp, rm):
             "Use ROIs from ROI Manager?",
             "The ROI Manager already has %d ROIs.\n"
             "Use them in this order?\n  %s\n"
-            "(the bleached ROI is subtracted from the 2nd one)\n\n"
+            "(the 2nd one %s)\n\n"
             "'Draw new' clears the ROI Manager." % (count, "\n  ".join(
-                "%d. %s" % (i + 1, l) for i, l in enumerate(labels))),
+                "%d. %s" % (i + 1, l) for i, l in enumerate(labels)),
+                "gets the bleached spot added" if include_spot
+                else "gets the bleached spot cut out"),
             "Use them", "Draw new")
         if answer is None:
             return None
         if answer:
             bleached, nucleus, background = [r.clone() for r in existing]
-            unbleached = subtract_roi(nucleus, bleached)
+            unbleached = make_unbleached(nucleus, bleached, include_spot)
             if unbleached is None:
-                IJ.error("ROI 2 does not overlap the bleached ROI (ROI 1), "
-                         "or lies entirely inside it.\n"
+                IJ.error("ROI 2 does not overlap the bleached ROI (ROI 1)"
+                         "%s.\n" % ("" if include_spot
+                                     else ", or lies entirely inside it") +
                          "Check the ROI order in the ROI Manager.")
                 return None
             rois = [bleached, unbleached, background]
@@ -271,14 +313,15 @@ def get_three_rois(imp, rm):
                     return None
                 if step != 2:
                     break
-                # Step 2: the user outlined the nucleus; remove the bleached spot
-                roi = subtract_roi(roi, rois[0])
+                # Step 2: the user outlined the nucleus; add or cut the spot
+                roi = make_unbleached(roi, rois[0], include_spot)
                 if roi is not None:
                     break
                 IJ.showMessage(
                     "Nucleus ROI does not fit",
-                    "The nucleus ROI must contain the bleached ROI and be\n"
-                    "larger than it. Please draw the whole nucleus again.")
+                    "The nucleus ROI must contain the bleached ROI%s.\n"
+                    "Please draw the whole nucleus again."
+                    % ("" if include_spot else " and be larger than it"))
             rois.append(roi)
 
     # Name the ROIs and put exactly these 3 in the ROI Manager
@@ -386,9 +429,15 @@ def main():
     IJ.run(imp, "Enhance Contrast", "saturated=0.35")
     imp.updateAndDraw()
 
+    # Should the Unbleached ROI include the bleached spot?
+    include_spot = ask_include_spot()
+    if include_spot is None:
+        IJ.log("FRAP ROI: canceled, nothing saved.")
+        return
+
     # The 3 ROIs: bleached, unbleached, background (asked one by one)
     rm = get_rm()
-    rois = get_three_rois(imp, rm)
+    rois = get_three_rois(imp, rm, include_spot)
     if rois is None:
         IJ.log("FRAP ROI: canceled, nothing saved.")
         return
@@ -417,7 +466,9 @@ def main():
     rm.runCommand("Save", zip_path)
     rm.reset()
 
-    IJ.log("Saved %s and %s" % (data_path, zip_path))
+    IJ.log("Saved %s and %s (Unbleached %s the bleached spot)"
+           % (data_path, zip_path,
+              "includes" if include_spot else "excludes"))
     close_image(imp)
 
 
