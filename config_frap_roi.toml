@@ -1,0 +1,24 @@
+# Parameters for frap_roi.py (Fiji FRAP ROI measurement).
+# Keep this file in the same folder as frap_roi.py.
+# A copy of the values actually used is saved next to every result as
+# <image name>_run_config.toml.
+# All keys are required; unknown keys are rejected to catch typos.
+
+# Default channel to measure, counted from 1 (1 = first channel of the file).
+# Shown in the settings dialog at the start, where it can be changed per image.
+# For Bio-Formats split windows, channel 1 is the window "... - C=0",
+# channel 2 is "... - C=1", and so on.
+channel = 1
+
+# Default for the dialog tick "Unbleached ROI includes the bleached spot":
+#   true  = Unbleached ROI is the whole nucleus
+#   false = Unbleached ROI is the nucleus minus the Bleached ROI
+include_bleached_spot = true
+
+# Auto brightness/contrast when the image opens (display only, pixel values
+# are not changed): percentage of saturated pixels.
+saturated = 0.35
+
+# Log summary of frame intervals: two gaps between frames count as the same
+# interval if they differ by less than this fraction (timing jitter).
+interval_tolerance = 0.2
