@@ -1048,6 +1048,93 @@ def plot_cell_fits(curves, results, condition, replicate, normalization="fullsca
     return fig
 
 
+def plot_single_cell_fit(curves, row, normalization="fullscale", model="single",
+                         time_unit="s", figsize=(3.4, 3.0)):
+    """Fit of one cell, as its own figure.
+
+    top    : normalized data (grey = pre-bleach, blue = post-bleach) and the
+             fitted curve (orange, drawn smoothly between the data points);
+             dashed line = plateau I0
+    bottom : residuals (data - fit) of the post-bleach points; they should
+             scatter around 0 without a trend
+    box    : mobile fraction, T-half, R², bleaching depth, gap ratio
+    title  : cell, condition and replicate; red with the reason if the cell
+             was excluded by QC
+
+    `row` is the cell's row of the results table.
+    """
+    g = curves[(curves["condition"].astype(str) == str(row["condition"])) &
+               (curves["replicate"] == str(row["replicate"])) &
+               (curves["cell"] == row["cell"])]
+    pre = g[g["phase"] == "pre"]
+    post = g[g["phase"] == "post"]
+    params = [row.get(p, np.nan) for p in FIT_PARAMS[model]]
+    fitted = np.all(np.isfinite(np.asarray(params, dtype=float)))
+    failed = row.get("qc_fail", "")
+    norm_name = "full scale" if normalization == "fullscale" else "double"
+
+    with plt.rc_context(STYLE):
+        fig, (ax, axr) = plt.subplots(2, 1, sharex=True, figsize=figsize,
+                                      gridspec_kw=dict(height_ratios=[3, 1], hspace=0.08))
+        ax.plot(pre["t"], pre[normalization], "o", ms=3, color="#9a9a9a",
+                label="pre-bleach", zorder=2)
+        ax.plot(post["t"], post[normalization], "o", ms=3, color="#0173b2",
+                label="post-bleach", zorder=2)
+        if fitted:
+            tt = np.linspace(0, post["t"].max(), 500)
+            ax.plot(tt, MODELS[model](tt, *params), color="#de8f05", linewidth=1.5,
+                    label="fit", zorder=3)
+            ax.axhline(params[0], color="#de8f05", linewidth=0.7, linestyle=(0, (3, 3)),
+                       zorder=1)
+            resid = post[normalization] - post["fit"]
+            axr.axhline(0, color="#777777", linewidth=0.7)
+            axr.plot(post["t"], resid, "o", ms=2.5, color="#0173b2")
+            lim = np.nanmax(np.abs(resid)) * 1.15 if len(resid) else 1
+            axr.set_ylim(-lim, lim)
+        ax.axvline(0, color="#999999", linewidth=0.7, linestyle=(0, (3, 3)), zorder=0)
+
+        text = (f"{norm_name} normalization\n"
+                f"Mobile fraction  {row['mobile_fraction']:.3f}\n"
+                f"T-half  {row['t_half']:.3g} {time_unit}\n"
+                f"R²  {row['r2']:.3f}\n"
+                f"Bleaching depth  {row['bleaching_depth']:.2f}\n"
+                f"Gap ratio  {row['gap_ratio']:.2f}")
+        ax.text(0.97, 0.05, text, transform=ax.transAxes, ha="right", va="bottom",
+                fontsize=7, linespacing=1.35,
+                bbox=dict(boxstyle="round,pad=0.4", facecolor="white",
+                          edgecolor="#cccccc", linewidth=0.6))
+        # legend in one row above the plot, never on the data
+        ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), ncol=3, fontsize=7,
+                  handletextpad=0.2, columnspacing=1.0, markerscale=1.2, borderaxespad=0.1)
+        ax.set_ylabel("Normalized intensity")
+        axr.set_ylabel("Residual", fontsize=8)
+        axr.set_xlabel(f"Time after bleach ({time_unit})")
+        title = f"{row['cell']}  ·  {row['condition']}, replicate {row['replicate']}"
+        if failed:
+            title += f"\nExcluded: {failed}"
+        ax.set_title(title, fontsize=8.5, fontweight="normal",
+                     color="#c0392b" if failed else "#222222", pad=16, loc="left")
+        sns.despine(fig=fig)
+        fig.align_ylabels([ax, axr])
+    return fig
+
+
+def save_single_cell_fits(curves, results, folder, normalization="fullscale",
+                          model="single", time_unit="s", formats=("png",), dpi=300):
+    """One figure per cell (plot_single_cell_fit), saved as
+    <folder>/<condition>_rep<replicate>/<cell>.<ext>. Returns the number saved."""
+    folder = Path(folder)
+    n = 0
+    for _, row in results.iterrows():
+        fig = plot_single_cell_fit(curves, row, normalization, model, time_unit)
+        sample = "".join(ch if ch.isalnum() else "_"
+                         for ch in f"{row['condition']}_rep{row['replicate']}")
+        save_figure(fig, folder / sample, str(row["cell"]), formats, dpi)
+        plt.close(fig)
+        n += 1
+    return n
+
+
 def plot_expression_scatter(df, metrics, expr_col="nucleus_mfi", names=None, labels=None):
     """Each metric vs expression level (pre-bleach nuclear intensity), one
     colour per condition, Spearman rho per condition in the legend."""

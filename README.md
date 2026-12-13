@@ -83,7 +83,9 @@ condition × replicate) and does:
 - **easyFRAP analysis** of every cell (formulas below)
 - **quality control**: SuperPlots of bleaching depth, gap ratio and R²; cells
   with a failed fit or below the thresholds are excluded (default R² < 0.8)
-- **fit of every cell**: one figure per sample to check the fits by eye
+- **fit of every cell**: one figure per cell (data, fit, residuals, and its
+  mobile fraction, T-half, R², bleaching depth and gap ratio; red title if
+  excluded by QC), plus an overview page per sample
 - **mean recovery curves**: mean ± SD per condition (SD between replicates with
   ≥ 2 replicates, otherwise between cells) with the fit of the mean curve
 - **statistics** on mobile fraction and T-half, as in the foci project:
@@ -223,6 +225,7 @@ on the plots.
 | `ALPHA` | `0.05` | Significance level | |
 | `SAVE_RESULTS` | `True` | Save tables and figures | |
 | `FIG_FORMATS` | `("pdf", "png")` | Figure file formats | Add `"svg"` or `"tiff"` if needed |
+| `CELL_FIG_FORMATS` | `("png",)` | File formats of the figure of every cell | Add `"pdf"` for an editable version |
 
 ### Notebook outputs
 
@@ -240,7 +243,7 @@ Saved in `OUTPUT_DIR`:
 | `expression_correlation.csv` | Spearman ρ of mobile fraction and T-half with expression, per condition |
 | `analysis_parameters.toml` | Every parameter and sample of the run |
 | `figures/` | `qc_superplots`, `mean_recovery_curves` (+ `_zoom`), `superplots_mobile_fraction_t_half`, `fold_changes`, `expression_superplot`, `expression_correlation` — PDF + PNG |
-| `fits/` | `fits_<condition>_rep<replicate>.png`: the fit of every cell of one sample |
+| `fits/` | `<condition>_rep<replicate>/<cell>.png`: the fit of every cell with its residuals; `overview_<condition>_rep<replicate>.png`: all cells of one sample on one page |
 
 ### Measured features
 
