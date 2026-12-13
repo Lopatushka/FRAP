@@ -1048,74 +1048,205 @@ def plot_cell_fits(curves, results, condition, replicate, normalization="fullsca
     return fig
 
 
+# ----- Fit figures: one cell, and all cells of one sample -----
+
+FIT_STYLE = {
+    **STYLE,
+    "font.size": 10,
+    "axes.labelsize": 10.5,
+    "axes.titlesize": 11,
+    "xtick.labelsize": 9,
+    "ytick.labelsize": 9,
+    "legend.fontsize": 9,
+    "axes.grid": True,
+    "axes.grid.axis": "y",
+    "grid.color": "#ececec",
+    "grid.linewidth": 0.7,
+}
+
+PRE_COLOUR = "#9a9a9a"      # pre-bleach data
+DATA_COLOUR = "#0173b2"     # post-bleach data (single cell)
+FIT_COLOUR = "#de8f05"      # fitted curve (single cell)
+FAIL_COLOUR = "#c0392b"     # excluded cells
+
+
+def _cell_curve(curves, condition, replicate, cell):
+    """Rows of `curves` for one cell."""
+    return curves[(curves["condition"].astype(str) == str(condition)) &
+                  (curves["replicate"] == str(replicate)) & (curves["cell"] == cell)]
+
+
+def _fit_params(row, model):
+    """Fitted parameters of a results row, or None if the fit failed."""
+    p = np.array([row.get(k, np.nan) for k in FIT_PARAMS[model]], dtype=float)
+    return p if np.all(np.isfinite(p)) else None
+
+
+def _zoom_end(t_half, t_max, zoom):
+    """Right end of the zoom panel: `zoom` (time units), or automatically
+    8 x T-half; None if a zoom would show (almost) the whole curve."""
+    if zoom is False:
+        return None
+    end = zoom if zoom else (8 * t_half if np.isfinite(t_half) and t_half > 0 else None)
+    if end is None or end >= 0.6 * t_max:
+        return None
+    return float(end)
+
+
+def _bleach_marks(ax, label=True):
+    """Shade the pre-bleach period and mark the bleach at t = 0."""
+    lo = ax.get_xlim()[0]
+    ax.axvspan(lo, 0, color="#f2f2f2", zorder=0, linewidth=0)
+    ax.axvline(0, color="#8c8c8c", linewidth=0.8, linestyle=(0, (3, 3)), zorder=1)
+    ax.set_xlim(left=lo)
+    if label:
+        ax.text(0, 1.0, " bleach", transform=ax.get_xaxis_transform(), ha="left", va="top",
+                fontsize=8, color="#6f6f6f")
+
+
+def _zoom_axes(ax, end, time_unit="s"):
+    """Style a zoom panel showing -4 % .. end of the time axis; its label sits
+    inside the panel, top right, so it never meets the legend."""
+    ax.set_xlim(-0.04 * end, end)
+    ax.axvspan(-0.04 * end, 0, color="#f2f2f2", zorder=0, linewidth=0)
+    ax.axvline(0, color="#8c8c8c", linewidth=0.8, linestyle=(0, (3, 3)), zorder=1)
+    ax.tick_params(labelleft=False)
+    ax.text(0.97, 0.98, f"zoom: first {end:.3g} {time_unit}", transform=ax.transAxes,
+            ha="right", va="top", fontsize=9, color="#555555",
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor="none"))
+
+
+def _card(ax, title, lines, colour="#222222"):
+    """Parameter card: a title and aligned 'name  value' lines in an empty axes.
+    A line (None, text) starts a small italic section heading."""
+    ax.axis("off")
+    ax.text(0, 1, title, transform=ax.transAxes, ha="left", va="top", fontsize=10.5,
+            fontweight="bold", color=colour)
+    y = 0.90
+    for name, value in lines:
+        if name is None:
+            y -= 0.03
+            ax.text(0, y, value, transform=ax.transAxes, ha="left", va="top",
+                    fontsize=8.5, color="#6f6f6f", style="italic")
+            y -= 0.07
+            continue
+        ax.text(0, y, name, transform=ax.transAxes, ha="left", va="top", fontsize=9,
+                color="#444444")
+        ax.text(1, y, value, transform=ax.transAxes, ha="right", va="top", fontsize=9,
+                color="#111111", fontweight="bold")
+        y -= 0.075
+    return y
+
+
 def plot_single_cell_fit(curves, row, normalization="fullscale", model="single",
-                         time_unit="s", figsize=(3.4, 3.0)):
+                         time_unit="s", zoom=None, figsize=(11.0, 5.0)):
     """Fit of one cell, as its own figure.
 
-    top    : normalized data (grey = pre-bleach, blue = post-bleach) and the
-             fitted curve (orange, drawn smoothly between the data points);
-             dashed line = plateau I0
-    bottom : residuals (data - fit) of the post-bleach points; they should
-             scatter around 0 without a trend
-    box    : mobile fraction, T-half, R², bleaching depth, gap ratio
-    title  : cell, condition and replicate; red with the reason if the cell
-             was excluded by QC
-
+    top left     : normalized data (grey = pre-bleach, blue = post-bleach),
+                   fitted curve (orange) and its plateau I0 (dashed); the
+                   pre-bleach period is shaded
+    top middle   : zoom on the fast phase (0 .. 8 x T-half, or 0 .. `zoom`;
+                   zoom=False: no zoom), with T-half marked
+    bottom       : residuals (data - fit), full and zoomed; they should scatter
+                   around 0 (blue band = ± SD of the residuals)
+    right        : the cell's parameters; red title and the reason if the cell
+                   was excluded by QC
     `row` is the cell's row of the results table.
     """
-    g = curves[(curves["condition"].astype(str) == str(row["condition"])) &
-               (curves["replicate"] == str(row["replicate"])) &
-               (curves["cell"] == row["cell"])]
-    pre = g[g["phase"] == "pre"]
-    post = g[g["phase"] == "post"]
-    params = [row.get(p, np.nan) for p in FIT_PARAMS[model]]
-    fitted = np.all(np.isfinite(np.asarray(params, dtype=float)))
+    g = _cell_curve(curves, row["condition"], row["replicate"], row["cell"])
+    pre, post = g[g["phase"] == "pre"], g[g["phase"] == "post"]
+    p = _fit_params(row, model)
     failed = row.get("qc_fail", "")
     norm_name = "full scale" if normalization == "fullscale" else "double"
+    t_max = float(post["t"].max())
+    end = _zoom_end(row["t_half"], t_max, zoom)
+    resid = (post[normalization] - post["fit"]) if p is not None else None
 
-    with plt.rc_context(STYLE):
-        fig, (ax, axr) = plt.subplots(2, 1, sharex=True, figsize=figsize,
-                                      gridspec_kw=dict(height_ratios=[3, 1], hspace=0.08))
-        ax.plot(pre["t"], pre[normalization], "o", ms=3, color="#9a9a9a",
-                label="pre-bleach", zorder=2)
-        ax.plot(post["t"], post[normalization], "o", ms=3, color="#0173b2",
-                label="post-bleach", zorder=2)
-        if fitted:
-            tt = np.linspace(0, post["t"].max(), 500)
-            ax.plot(tt, MODELS[model](tt, *params), color="#de8f05", linewidth=1.5,
-                    label="fit", zorder=3)
-            ax.axhline(params[0], color="#de8f05", linewidth=0.7, linestyle=(0, (3, 3)),
-                       zorder=1)
-            resid = post[normalization] - post["fit"]
-            axr.axhline(0, color="#777777", linewidth=0.7)
-            axr.plot(post["t"], resid, "o", ms=2.5, color="#0173b2")
-            lim = np.nanmax(np.abs(resid)) * 1.15 if len(resid) else 1
-            axr.set_ylim(-lim, lim)
-        ax.axvline(0, color="#999999", linewidth=0.7, linestyle=(0, (3, 3)), zorder=0)
+    with plt.rc_context(FIT_STYLE):
+        fig = plt.figure(figsize=figsize)
+        cols = [3.0, 1.6, 1.5] if end is not None else [4.6, 1.5]
+        gs = fig.add_gridspec(2, len(cols), width_ratios=cols, height_ratios=[3.2, 1],
+                              hspace=0.08, wspace=0.10)
+        ax = fig.add_subplot(gs[0, 0])
+        axr = fig.add_subplot(gs[1, 0], sharex=ax)
+        card = fig.add_subplot(gs[:, -1])
+        panels = [(ax, axr, t_max)]
+        if end is not None:
+            axz = fig.add_subplot(gs[0, 1], sharey=ax)
+            axzr = fig.add_subplot(gs[1, 1], sharey=axr)
+            panels.append((axz, axzr, end))
 
-        text = (f"{norm_name} normalization\n"
-                f"Mobile fraction  {row['mobile_fraction']:.3f}\n"
-                f"T-half  {row['t_half']:.3g} {time_unit}\n"
-                f"R²  {row['r2']:.3f}\n"
-                f"Bleaching depth  {row['bleaching_depth']:.2f}\n"
-                f"Gap ratio  {row['gap_ratio']:.2f}")
-        ax.text(0.97, 0.05, text, transform=ax.transAxes, ha="right", va="bottom",
-                fontsize=7, linespacing=1.35,
-                bbox=dict(boxstyle="round,pad=0.4", facecolor="white",
-                          edgecolor="#cccccc", linewidth=0.6))
-        # legend in one row above the plot, never on the data
-        ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), ncol=3, fontsize=7,
-                  handletextpad=0.2, columnspacing=1.0, markerscale=1.2, borderaxespad=0.1)
-        ax.set_ylabel("Normalized intensity")
-        axr.set_ylabel("Residual", fontsize=8)
+        for k, (a, ar, t_end) in enumerate(panels):
+            ms = 4.4 if k == 0 else 5.0
+            a.plot(pre["t"], pre[normalization], "o", ms=ms, color=PRE_COLOUR, mec="white",
+                   mew=0.4, label="pre-bleach", zorder=3)
+            shown = post[post["t"] <= t_end]
+            a.plot(shown["t"], shown[normalization], "o", ms=ms, color=DATA_COLOUR, mec="white",
+                   mew=0.4, alpha=0.9, label="post-bleach", zorder=3)
+            if p is not None:
+                tt = np.linspace(0, t_end, 800)
+                a.plot(tt, MODELS[model](tt, *p), color=FIT_COLOUR, linewidth=2.4,
+                       label=f"{model}-exponential fit", zorder=4, solid_capstyle="round")
+                a.axhline(p[0], color=FIT_COLOUR, linewidth=0.9, linestyle=(0, (4, 3)), zorder=2)
+                r = resid[post["t"] <= t_end]
+                sd = float(np.nanstd(resid))
+                ar.axhspan(-sd, sd, color="#e8f1f8", zorder=0, linewidth=0)
+                ar.axhline(0, color="#777777", linewidth=0.9)
+                ar.vlines(shown["t"], 0, r, color=DATA_COLOUR, linewidth=0.6, alpha=0.5)
+                ar.plot(shown["t"], r, "o", ms=3.2, color=DATA_COLOUR, mec="white", mew=0.3)
+            ar.grid(False)
+            sns.despine(ax=a)
+            sns.despine(ax=ar)
+
+        _bleach_marks(ax)
+        ax.set_ylabel(f"Normalized intensity ({norm_name})")
+        ax.tick_params(labelbottom=False)
+        axr.set_ylabel("Residual")
         axr.set_xlabel(f"Time after bleach ({time_unit})")
-        title = f"{row['cell']}  ·  {row['condition']}, replicate {row['replicate']}"
-        if failed:
-            title += f"\nExcluded: {failed}"
-        ax.set_title(title, fontsize=8.5, fontweight="normal",
-                     color="#c0392b" if failed else "#222222", pad=16, loc="left")
-        sns.despine(fig=fig)
+        if resid is not None and len(resid):
+            lim = float(np.nanmax(np.abs(resid))) * 1.2
+            axr.set_ylim(-lim, lim)
+        if p is not None:
+            ax.text(1.0, p[0], " I₀", transform=ax.get_yaxis_transform(), va="bottom",
+                    ha="right", fontsize=9, color="#8a5a00")
+        if end is not None:
+            _zoom_axes(axz, end, time_unit)
+            axz.tick_params(labelbottom=False)
+            axzr.set_xlim(axz.get_xlim())
+            axzr.tick_params(labelleft=False)
+            axzr.set_xlabel(f"Time after bleach ({time_unit})")
+            if p is not None and np.isfinite(row["t_half"]) and row["t_half"] <= end:
+                y_half = MODELS[model](row["t_half"], *p)
+                axz.plot([row["t_half"]] * 2, [ax.get_ylim()[0], y_half], color="#555555",
+                         linewidth=0.9, linestyle=(0, (2, 2)), zorder=2)
+                axz.plot(row["t_half"], y_half, "o", ms=5, color="white", mec="#333333",
+                         mew=1, zorder=5)
+                axz.annotate("t½", (row["t_half"], ax.get_ylim()[0]), xytext=(3, 3),
+                             textcoords="offset points", fontsize=9, color="#333333")
+
+        ax.legend(loc="lower left", bbox_to_anchor=(0, 1.0), ncol=3, handletextpad=0.3,
+                  columnspacing=1.2, markerscale=1.1, borderaxespad=0.2)
+        ax.set_title(str(row["cell"]), loc="left", pad=26, fontsize=12, fontweight="bold",
+                     color=FAIL_COLOUR if failed else "#111111")
         fig.align_ylabels([ax, axr])
+
+        lines = [
+            ("Mobile fraction", f"{row['mobile_fraction']:.3f}"),
+            ("Immobile fraction", f"{row['immobile_fraction']:.3f}"),
+            ("T-half", f"{row['t_half']:.3g} {time_unit}"),
+            ("R²", f"{row['r2']:.3f}"),
+            (None, "bleaching"),
+            ("Bleaching depth", f"{row['bleaching_depth']:.2f}"),
+            ("Gap ratio", f"{row['gap_ratio']:.2f}"),
+            (None, "sample"),
+            ("Condition", f"{row['condition']}"),
+            ("Replicate", f"{row['replicate']}"),
+        ]
+        y = _card(card, "Excluded" if failed else "Fit results", lines,
+                  colour=FAIL_COLOUR if failed else "#111111")
+        if failed:
+            card.text(0, y - 0.02, "Reason: " + failed, transform=card.transAxes, ha="left",
+                      va="top", fontsize=8.5, color=FAIL_COLOUR, wrap=True)
     return fig
 
 
@@ -1133,6 +1264,125 @@ def save_single_cell_fits(curves, results, folder, normalization="fullscale",
         plt.close(fig)
         n += 1
     return n
+
+
+def plot_sample_fits(curves, results, condition, replicate, normalization="fullscale",
+                     model="single", time_unit="s", colour=None, zoom=None,
+                     show_excluded=True, figsize=(12.0, 5.2)):
+    """All cells of one sample on one graph.
+
+    thin coloured lines : fitted curve of every cell that passed QC
+    grey dashed lines   : fitted curves of excluded cells (show_excluded)
+    black markers, band : mean ± SD of the data of the kept cells
+    thick black line    : fit of that mean curve
+    middle panel        : zoom on the fast phase (0 .. 8 x median T-half, or
+                          0 .. `zoom`; zoom=False: no zoom)
+    right               : n, mean ± SD of the per-cell parameters, and the
+                          parameters of the mean-curve fit
+    """
+    sub = results[(results["condition"].astype(str) == str(condition)) &
+                  (results["replicate"] == str(replicate))]
+    if sub.empty:
+        return None
+    kept = sub[sub["qc_fail"] == ""] if "qc_fail" in sub else sub
+    excl = sub.drop(kept.index)
+    if colour is None:
+        cats = [c for c in results["condition"].cat.categories if (results["condition"] == c).any()]
+        colour = condition_palette(cats).get(condition, DATA_COLOUR)
+    norm_name = "full scale" if normalization == "fullscale" else "double"
+
+    # Mean ± SD of the data of the kept cells, frame by frame
+    g = curves[(curves["condition"].astype(str) == str(condition)) &
+               (curves["replicate"] == str(replicate)) & curves["cell"].isin(kept["cell"]) &
+               curves["phase"].isin(["pre", "post"])]
+    mean = g.groupby("frame").agg(t=("t", "median"), phase=("phase", "first"),
+                                  m=(normalization, "mean"), sd=(normalization, "std"))
+    post_mean = mean[mean["phase"] == "post"]
+    mparams, mr2 = fit_recovery(post_mean["t"].to_numpy(float), post_mean["m"].to_numpy(float), model)
+    m_mf, m_th = recovery_parameters(mparams, model, normalization, post_mean["t"].max())
+    mp = np.array(list(mparams.values()), dtype=float)
+    mp = mp if np.all(np.isfinite(mp)) else None
+    t_max = float(curves.loc[curves["cell"].isin(sub["cell"]) & (curves["phase"] == "post"), "t"].max())
+    th_med = float(kept["t_half"].median()) if len(kept) else np.nan
+    end = _zoom_end(th_med, t_max, zoom)
+
+    def draw(target, t_end, lw_cell, lw_mean, with_labels):
+        tt = np.linspace(0, t_end, 600)
+        if show_excluded:
+            for i, (_, r) in enumerate(excl.iterrows()):
+                p = _fit_params(r, model)
+                if p is not None:
+                    target.plot(tt, MODELS[model](tt, *p), color="#b5b5b5", linewidth=lw_cell,
+                                linestyle=(0, (3, 2)), zorder=2,
+                                label=f"excluded (n = {len(excl)})" if with_labels and i == 0 else None)
+        for i, (_, r) in enumerate(kept.iterrows()):
+            p = _fit_params(r, model)
+            if p is not None:
+                target.plot(tt, MODELS[model](tt, *p), color=colour, linewidth=lw_cell,
+                            alpha=0.6, zorder=3, solid_capstyle="round",
+                            label=f"cell fits (n = {len(kept)})" if with_labels and i == 0 else None)
+        m = mean[mean["t"] <= t_end]
+        for k, ph in enumerate(("pre", "post")):
+            part = m[m["phase"] == ph]
+            target.fill_between(part["t"], part["m"] - part["sd"], part["m"] + part["sd"],
+                                color="#222222", alpha=0.10, linewidth=0, zorder=1,
+                                label="mean ± SD" if with_labels and k == 1 else None)
+        target.plot(m["t"], m["m"], "o", ms=3.4, color="#222222", mec="white", mew=0.4,
+                    zorder=5, label="_nolegend_")
+        if mp is not None:
+            target.plot(tt, MODELS[model](tt, *mp), color="#111111", linewidth=lw_mean,
+                        zorder=6, solid_capstyle="round",
+                        label="fit of the mean" if with_labels else None)
+
+    with plt.rc_context(FIT_STYLE):
+        fig = plt.figure(figsize=figsize)
+        cols = [3.0, 1.6, 1.55] if end is not None else [4.6, 1.55]
+        gs = fig.add_gridspec(1, len(cols), width_ratios=cols, wspace=0.10)
+        ax = fig.add_subplot(gs[0, 0])
+        card = fig.add_subplot(gs[0, -1])
+
+        draw(ax, t_max, 1.2, 2.8, True)
+        _bleach_marks(ax)
+        ax.set_xlabel(f"Time after bleach ({time_unit})")
+        ax.set_ylabel(f"Normalized intensity ({norm_name})")
+        sns.despine(ax=ax)
+        if end is not None:
+            axz = fig.add_subplot(gs[0, 1], sharey=ax)
+            draw(axz, end, 1.2, 2.6, False)
+            _zoom_axes(axz, end, time_unit)
+            axz.set_xlabel(f"Time after bleach ({time_unit})")
+            sns.despine(ax=axz)
+
+        handles, labels_ = ax.get_legend_handles_labels()
+        if "mean ± SD" in labels_:      # band + markers as one legend entry
+            i = labels_.index("mean ± SD")
+            handles[i] = (handles[i], plt.Line2D([], [], marker="o", ls="", color="#222222", ms=4))
+        ax.legend(handles, labels_, loc="lower left", bbox_to_anchor=(0, 1.0),
+                  ncol=len(labels_), handletextpad=0.4, columnspacing=1.2, borderaxespad=0.2)
+        ax.set_title(f"{condition}  ·  replicate {replicate}", loc="left", pad=26,
+                     fontsize=12, fontweight="bold")
+
+        def mean_sd(col):
+            v = kept[col].dropna()
+            if not len(v):
+                return "–"
+            return f"{v.mean():.3g} ± {v.std(ddof=1):.2g}" if len(v) > 1 else f"{v.iloc[0]:.3g}"
+
+        lines = [
+            ("Cells kept", f"{len(kept)} / {len(sub)}"),
+            (None, "per cell, mean ± SD"),
+            ("Mobile fraction", mean_sd("mobile_fraction")),
+            (f"T-half ({time_unit})", mean_sd("t_half")),
+            ("R²", mean_sd("r2")),
+            ("Bleach depth", mean_sd("bleaching_depth")),
+            ("Gap ratio", mean_sd("gap_ratio")),
+            (None, "fit of the mean curve"),
+            ("Mobile fraction", f"{m_mf:.3f}" if np.isfinite(m_mf) else "–"),
+            (f"T-half ({time_unit})", f"{m_th:.3g}" if np.isfinite(m_th) else "–"),
+            ("R²", f"{mr2:.3f}" if np.isfinite(mr2) else "–"),
+        ]
+        _card(card, "Sample summary", lines)
+    return fig
 
 
 def plot_expression_scatter(df, metrics, expr_col="nucleus_mfi", names=None, labels=None):

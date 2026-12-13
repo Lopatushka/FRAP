@@ -83,9 +83,10 @@ condition × replicate) and does:
 - **easyFRAP analysis** of every cell (formulas below)
 - **quality control**: SuperPlots of bleaching depth, gap ratio and R²; cells
   with a failed fit or below the thresholds are excluded (default R² < 0.8)
-- **fit of every cell**: one figure per cell (data, fit, residuals, and its
-  mobile fraction, T-half, R², bleaching depth and gap ratio; red title if
-  excluded by QC), plus an overview page per sample
+- **fit of every cell**: one large figure per cell (data, fit, zoom on the fast
+  phase, residuals, and its mobile fraction, T-half, R², bleaching depth and gap
+  ratio; red title if excluded by QC), and one graph per sample with the fits of
+  all its cells, the mean ± SD and the fit of the mean
 - **mean recovery curves**: mean ± SD per condition (SD between replicates with
   ≥ 2 replicates, otherwise between cells) with the fit of the mean curve
 - **statistics** on mobile fraction and T-half, as in the foci project:
@@ -243,7 +244,7 @@ Saved in `OUTPUT_DIR`:
 | `expression_correlation.csv` | Spearman ρ of mobile fraction and T-half with expression, per condition |
 | `analysis_parameters.toml` | Every parameter and sample of the run |
 | `figures/` | `qc_superplots`, `mean_recovery_curves` (+ `_zoom`), `superplots_mobile_fraction_t_half`, `fold_changes`, `expression_superplot`, `expression_correlation` — PDF + PNG |
-| `fits/` | `<condition>_rep<replicate>/<cell>.png`: the fit of every cell with its residuals; `overview_<condition>_rep<replicate>.png`: all cells of one sample on one page |
+| `fits/` | `<condition>_rep<replicate>/<cell>.png`: the fit of every cell, with a zoom on the fast phase, residuals and its parameters; `sample_<condition>_rep<replicate>.pdf/.png`: the fits of all cells of one sample on one graph, with the mean ± SD and the fit of the mean; `overview_<condition>_rep<replicate>.png`: grid of all cells of one sample |
 
 ### Measured features
 
