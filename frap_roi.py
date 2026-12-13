@@ -1,7 +1,6 @@
 from ij import IJ, WindowManager
 from ij.plugin.frame import RoiManager
 from ij.measure import ResultsTable
-from ij.process import ImageStatistics
 from ij.measure import Measurements
 from ij.gui import NonBlockingGenericDialog
 import os
@@ -81,7 +80,7 @@ def measure_rois(imp, rois, time_factors = None):
                 else:
                     continue       
         else:
-            rt.addValue("Time", t)
+            rt.addValue("Time", n)
 
         for i, roi in enumerate(rois):
             roi_name = roi.getName()
@@ -90,11 +89,8 @@ def measure_rois(imp, rois, time_factors = None):
 
             imp.setRoi(roi)
 
-            stats = ImageStatistics.getStatistics(
-            imp.getProcessor(),
-            Measurements.MEAN,
-            imp.getCalibration()
-            )
+            # imp.getStatistics applies the ROI shape mask, not just its bounding box
+            stats = imp.getStatistics(Measurements.MEAN)
 
             rt.addValue(roi_name, stats.mean)
 
