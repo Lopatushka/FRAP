@@ -1,43 +1,42 @@
 """
-FRAP ROI measurement script for Fiji (Jython).
+FRAP ROI measurement script for Fiji (Jython), for a folder of images.
 
-Run from the Fiji Script Editor (language: Python) with a FRAP time series
-open. Bio-Formats "split channels" imports are supported.
-
-Defaults are read from config_frap_roi.toml, kept in the same folder as this
-script.
+Run from the Fiji Script Editor (language: Python). No image needs to be
+open. Defaults are read from config_frap_roi.toml, kept in the same folder
+as this script.
 
 Workflow
 --------
-1. Settings dialog:
-     - channel to measure (counted from 1; default from the config)
-     - tick: Unbleached ROI includes the bleached spot (default from config)
-2. Keeps the chosen channel. For split windows ("name - C=0", "name - C=1",
-   ...) channel N is the window "C=N-1"; the other channels of that file are
-   closed. Images of other files stay open.
-3. Reads the time of every frame from the original microscope file's
-   metadata (Bio-Formats). Frame 1 = 0 s. If there are no usable time stamps,
-   the Time column is the frame number 1, 2, 3, ... The source and the
-   intervals found are written to the Log window.
-4. Auto-adjusts brightness/contrast (display only, pixel values unchanged).
-5. Asks you to draw 3 ROIs, one at a time, in this order:
-     1. Bleached   - the region hit by the bleach laser
-     2. Unbleached - you draw the WHOLE NUCLEUS; depending on the tick it is
-                     kept whole, or the Bleached ROI is cut out of it
-     3. Background - a region outside the cell
-   If the ROI Manager already holds exactly 3 ROIs (e.g. loaded from a saved
-   _ROIs.zip), you can reuse them; they are taken in ROI Manager order and
-   the 2nd one is adjusted the same way (spot added back or cut out).
-6. Asks for an output folder.
-7. Measures the mean intensity of every ROI in every time frame.
-8. Saves, in the output folder:
-     <image name>.csv             Time, Bleached, Unbleached, Background
-     <image name>_ROIs.zip        the 3 ROIs
-     <image name>_run_config.toml settings used for this image
-   then clears the ROI Manager and closes the image.
+1. Settings dialog (defaults from the config, folders from the last run):
+     - input folder with the images
+     - output folder for the results
+     - channel to measure (counted from 1)
+     - tick: Unbleached ROI includes the bleached spot
+     - tick: skip images already measured (their .csv exists)
+2. For every image in the input folder with the config's file_extension
+   (default .czi; sorted by name, subfolders are not searched):
+   a. Opens it with Bio-Formats (first series, channels not split).
+   b. Reads the time of every frame from the file's metadata. Frame 1 = 0 s.
+      If there are no usable time stamps, the Time column is the frame
+      number 1, 2, 3, ... The source and the intervals are written to the
+      Log window.
+   c. Auto-adjusts brightness/contrast (display only).
+   d. Asks you to draw 3 ROIs, one at a time:
+        1. Bleached   - the region hit by the bleach laser
+        2. Unbleached - you draw the WHOLE NUCLEUS; depending on the tick it
+                        is kept whole, or the Bleached ROI is cut out of it
+        3. Background - a region outside the cell
+      Each ROI dialog also has "Skip image" (go to the next image, nothing
+      saved) and Cancel (stop the whole run).
+   e. Measures the mean intensity of every ROI in every frame and saves:
+        <image name>.csv             Time, Bleached, Unbleached, Background
+        <image name>_ROIs.zip        the 3 ROIs
+        <image name>_run_config.toml settings used for this image
+   f. Closes the image and goes to the next one.
+3. Writes a summary to the Log window.
 """
 
-from ij import IJ, WindowManager, Prefs
+from ij import IJ, Prefs
 from ij.plugin.frame import RoiManager
 from ij.measure import ResultsTable
 from ij.measure import Measurements
@@ -53,20 +52,21 @@ import os
 # Config file, kept next to this script
 CONFIG_NAME = "config_frap_roi.toml"
 
-# Where the config path is remembered if Fiji does not tell the script its
-# own location (saved in Fiji's IJ_Prefs.txt)
-CONFIG_PREFS_KEY = "frap_roi.config_path"
+# Keys under which Fiji remembers things between runs (IJ_Prefs.txt)
+PREFS_CONFIG = "frap_roi.config_path"    # config location, if Fiji does not
+                                         # tell the script its own folder
+PREFS_INPUT = "frap_roi.input_dir"       # last input folder
+PREFS_OUTPUT = "frap_roi.output_dir"     # last output folder
 
 # Expected config keys and their types (see config_frap_roi.toml)
 CONFIG_TYPES = {
+    "file_extension": (str,),
     "channel": (int,),
     "include_bleached_spot": (bool,),
+    "skip_done": (bool,),
     "saturated": (int, float),
     "interval_tolerance": (int, float),
 }
-
-# Text Bio-Formats puts between the file name and the channel index (from 0)
-SPLIT_MARK = " - C="
 
 # The 3 ROIs, in the order they are asked for and written to the CSV
 # (the same order EasyFRAP expects: ROI1 bleached, ROI2 reference,
@@ -76,6 +76,10 @@ ROI_SPECS = [
     ("Unbleached", "outline the WHOLE NUCLEUS, including the bleached spot"),
     ("Background", "a background region outside the cell"),
 ]
+
+# What the ROI dialogs return besides a ROI
+SKIP = "skip"   # user chose "Skip image"
+STOP = "stop"   # user chose Cancel: stop the run
 
 
 # ---------------------------------------------------------------------------
@@ -98,14 +102,14 @@ def find_config():
     except NameError:
         pass  # __file__ not defined in this Fiji run
 
-    path = Prefs.get(CONFIG_PREFS_KEY, "")
+    path = Prefs.get(PREFS_CONFIG, "")
     if path and os.path.isfile(path):
         return path
 
     od = OpenDialog("Locate " + CONFIG_NAME + " (in the frap_roi.py folder)")
     path = od.getPath()
     if path and os.path.isfile(path):
-        Prefs.set(CONFIG_PREFS_KEY, path)
+        Prefs.set(PREFS_CONFIG, path)
         Prefs.savePreferences()
         return path
     return None
@@ -129,7 +133,7 @@ def parse_value(text):
     if text == "false":
         return False
     if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
-        return text[1:-1]
+        return str(text[1:-1])
     try:
         return int(text)
     except ValueError:
@@ -190,7 +194,8 @@ def toml_value(value):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return repr(value)
-    return '"%s"' % str(value).replace('"', "'")
+    # TOML strings: escape backslashes (Windows paths) and quotes
+    return '"%s"' % str(value).replace("\\", "\\\\").replace('"', '\\"')
 
 
 def save_run_config(path, values):
@@ -205,33 +210,156 @@ def save_run_config(path, values):
 
 
 # ---------------------------------------------------------------------------
-# Dialogs and images
+# Settings dialog and file list
 # ---------------------------------------------------------------------------
+
+def normalize_extension(ext):
+    """'.CZI', 'czi', ' .czi ' -> '.czi'; '' stays '' (= every file)."""
+    ext = ext.strip().lower()
+    if ext and not ext.startswith("."):
+        ext = "." + ext
+    return ext
+
 
 def ask_settings(config):
     """
-    First dialog: channel to measure and the 'include bleached spot' tick,
-    with defaults from the config. Returns (channel, include_spot), or
-    (None, None) if the user cancels.
+    Settings dialog. Defaults come from the config; the folders from the
+    last run. The file extension is not asked: it comes from the config.
+    Returns a dict, or None if the user cancels.
     """
+    input_dir = Prefs.get(PREFS_INPUT, "")
+    output_dir = Prefs.get(PREFS_OUTPUT, "")
+    channel = config["channel"]
+    include_spot = config["include_bleached_spot"]
+    skip_done = config["skip_done"]
+
     while True:
         gd = GenericDialog("FRAP ROI settings")
-        gd.addNumericField("Channel to measure (1 = first):",
-                           config["channel"], 0)
+        gd.addDirectoryField("Input folder (images):", input_dir, 40)
+        gd.addDirectoryField("Output folder (results):", output_dir, 40)
+        gd.addNumericField("Channel to measure (1 = first):", channel, 0)
         gd.addCheckbox("Unbleached ROI includes the bleached spot",
-                       config["include_bleached_spot"])
-        gd.addMessage("ticked:     Unbleached = whole nucleus\n"
-                      "unticked: Unbleached = nucleus minus the Bleached ROI")
+                       include_spot)
+        gd.addCheckbox("Skip images already measured (.csv exists)",
+                       skip_done)
+        gd.addMessage("Unbleached ticked:     whole nucleus\n"
+                      "Unbleached unticked: nucleus minus the Bleached ROI\n"
+                      "Images processed: *%s (file_extension in %s)"
+                      % (normalize_extension(config["file_extension"])
+                         or " (all files)", CONFIG_NAME))
         gd.showDialog()
         if gd.wasCanceled():
-            return None, None
+            return None
 
+        input_dir = gd.getNextString().strip()
+        output_dir = gd.getNextString().strip()
         number = gd.getNextNumber()
         include_spot = gd.getNextBoolean()
-        if number == number and number >= 1 and number == int(number):
-            return int(number), include_spot  # number == number: not NaN
-        IJ.showMessage("Invalid channel",
-                       "The channel must be a whole number, 1 or more.")
+        skip_done = gd.getNextBoolean()
+
+        # Check the answers; on a problem show it and reopen the dialog
+        problem = None
+        if not input_dir or not os.path.isdir(input_dir):
+            problem = "The input folder does not exist:\n%s" % input_dir
+        elif not output_dir:
+            problem = "Please choose an output folder."
+        elif not (number == number and number >= 1   # number == number: not NaN
+                  and number == int(number)):
+            problem = "The channel must be a whole number, 1 or more."
+        if problem:
+            IJ.showMessage("FRAP ROI settings", problem)
+            continue
+
+        if not os.path.isdir(output_dir):
+            try:
+                os.makedirs(output_dir)
+            except OSError as e:
+                IJ.showMessage("FRAP ROI settings",
+                               "Cannot create the output folder:\n%s" % e)
+                continue
+
+        Prefs.set(PREFS_INPUT, input_dir)
+        Prefs.set(PREFS_OUTPUT, output_dir)
+        Prefs.savePreferences()
+        return {
+            "input_dir": input_dir,
+            "output_dir": output_dir,
+            "file_extension": normalize_extension(config["file_extension"]),
+            "channel": int(number),
+            "include_bleached_spot": include_spot,
+            "skip_done": skip_done,
+        }
+
+
+def list_images(folder, extension):
+    """
+    Files in folder (not subfolders) ending with extension, sorted by name.
+    Empty extension: every file except hidden ones and the script's own
+    output (.csv, .zip, .toml).
+    """
+    own_output = (".csv", ".zip", ".toml")
+    files = []
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path) or name.startswith("."):
+            continue
+        lower = name.lower()
+        if extension:
+            if lower.endswith(extension):
+                files.append(path)
+        elif not lower.endswith(own_output):
+            files.append(path)
+    return files
+
+
+def output_name(path):
+    """Base name for the output files: file name without its extension."""
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+# ---------------------------------------------------------------------------
+# Images
+# ---------------------------------------------------------------------------
+
+def open_image(path):
+    """
+    Open the first series of a file with Bio-Formats, channels not split.
+    Returns (ImagePlus, None) or (None, reason).
+    """
+    try:
+        import importlib
+        from loci.plugins import BF
+        # "in" is a Python keyword, so loci.plugins.in is imported by name
+        ImporterOptions = importlib.import_module(
+            "loci.plugins.in").ImporterOptions
+    except (ImportError, AttributeError):
+        imp = IJ.openImage(path)  # no Bio-Formats: plain ImageJ opener
+        return (imp, None) if imp else (None, "Fiji cannot open this file")
+
+    try:
+        options = ImporterOptions()
+        options.setId(path)
+        options.setSplitChannels(False)
+        options.setSplitFocalPlanes(False)
+        options.setSplitTimepoints(False)
+        options.setOpenAllSeries(False)
+        options.setVirtual(False)
+        options.setColorMode(ImporterOptions.COLOR_MODE_DEFAULT)
+        imps = BF.openImagePlus(options)
+    except (Exception, JavaException) as e:
+        return None, "Bio-Formats could not open it: %s" % e
+
+    if not imps:
+        return None, "the file contains no image"
+    for extra in imps[1:]:
+        extra.close()
+    return imps[0], None
+
+
+def close_image(imp):
+    """Close an image without the 'Save changes?' prompt."""
+    imp.changes = False
+    imp.close()
 
 
 def get_rm():
@@ -241,73 +369,6 @@ def get_rm():
         rm = RoiManager()
     rm.setVisible(True)
     return rm
-
-
-def safe_name(title):
-    """
-    Turn an image title into a base name for the output files.
-
-    "cell_1.5h.czi - C=1" -> "cell_1.5h"
-    Only the channel suffix and the last extension are removed, so dots
-    inside the name are kept.
-    """
-    base = title.split(SPLIT_MARK)[0].strip()
-    root, ext = os.path.splitext(base)
-    return root if ext else base
-
-
-def close_image(imp):
-    """Close an image without the 'Save changes?' prompt."""
-    imp.changes = False
-    imp.close()
-
-
-def select_channel_image(imp, channel):
-    """
-    Find the image and channel to measure.
-
-    channel is counted from 1 (1 = first channel of the file).
-    - Split-channel image ("name - C=0", "name - C=1", ...): keeps the
-      window "name - C=<channel-1>", closes the other channels of the same
-      file, and measures channel 1 of that window. Images from other files
-      stay open.
-    - Not split: measures channel `channel` of the image itself.
-
-    Returns (image, channel_in_image, None), or (None, None, error_message).
-    """
-    title = imp.getTitle()
-
-    if SPLIT_MARK not in title:
-        n = imp.getNChannels()
-        if channel > n:
-            return None, None, ("Channel %d was chosen, but '%s' has only %d "
-                                "channel(s)." % (channel, title, n))
-        return imp, channel, None
-
-    prefix = title.rsplit(SPLIT_MARK, 1)[0]
-    wanted = str(channel - 1)  # Bio-Formats counts split channels from 0
-    target = None
-    siblings = []
-    for img_id in WindowManager.getIDList() or []:
-        other = WindowManager.getImage(img_id)
-        other_title = other.getTitle()
-        if SPLIT_MARK not in other_title:
-            continue
-        other_prefix, other_tag = other_title.rsplit(SPLIT_MARK, 1)
-        if other_prefix != prefix:
-            continue  # a channel of a different file: leave it alone
-        if other_tag.strip() == wanted:
-            target = other
-        else:
-            siblings.append(other)
-
-    if target is None:
-        return None, None, ("Channel %d is the window '%s%s%s', which is not "
-                            "open." % (channel, prefix, SPLIT_MARK, wanted))
-
-    for other in siblings:
-        close_image(other)
-    return target, 1, None
 
 
 # ---------------------------------------------------------------------------
@@ -326,53 +387,15 @@ def get_frame_count(imp):
     return nframes, False
 
 
-def original_file_path(imp):
+def times_from_metadata(path, nframes, meta_channel, time_in_slices):
     """
-    Path of the microscope file the image was opened from, or None.
-    Uses the file info Bio-Formats stores with the image; if that is
-    missing, asks the user to pick the file (Cancel = no metadata).
-    """
-    fi = imp.getOriginalFileInfo()
-    if fi is not None and fi.directory and fi.fileName:
-        path = os.path.join(fi.directory, fi.fileName)
-        if os.path.isfile(path):
-            return path
-    od = OpenDialog("Original microscope file of: " + imp.getTitle() +
-                    " (Cancel = time as frame numbers)")
-    return od.getPath()  # None if canceled
-
-
-def pick_series(reader, meta, title, nframes, time_in_slices):
-    """
-    Index of the series (image) in a multi-image file that matches the open
-    image: same number of time points, and preferably a name that appears in
-    the window title. Returns None if no series has nframes time points.
-    """
-    matches = []
-    for s in range(reader.getSeriesCount()):
-        reader.setSeries(s)
-        size = reader.getSizeZ() if time_in_slices else reader.getSizeT()
-        if size == nframes:
-            matches.append(s)
-    if not matches:
-        return None
-    for s in matches:
-        name = meta.getImageName(s)
-        if name and name in title:
-            return s
-    return matches[0]
-
-
-def times_from_metadata(path, title, nframes, meta_channel, time_in_slices):
-    """
-    Read the time stamp (DeltaT) of every frame from the microscope file.
+    Read the time stamp (DeltaT) of every frame from the microscope file
+    (first series, the one open_image opens).
 
     Parameters
     ----------
     path : str
-        Original microscope file (.czi, .lif, .nd2, ...).
-    title : str
-        Window title, used to pick the right series in multi-image files.
+        Microscope file (.czi, .lif, .nd2, ...).
     nframes : int
         Number of time points in the open image.
     meta_channel : int
@@ -386,8 +409,6 @@ def times_from_metadata(path, title, nframes, meta_channel, time_in_slices):
     (times, None) with times in seconds, frame 1 = 0, or
     (None, reason) if the time stamps cannot be used.
     """
-    # Bio-Formats ships with Fiji; imported here so a missing Bio-Formats
-    # only disables the metadata times.
     try:
         from loci.formats import ImageReader, MetadataTools
         from ome.units import UNITS
@@ -397,16 +418,12 @@ def times_from_metadata(path, title, nframes, meta_channel, time_in_slices):
     meta = MetadataTools.createOMEXMLMetadata()
     reader = ImageReader()
     reader.setMetadataStore(meta)
+    series = 0
     try:
         try:
             reader.setId(path)
         except (Exception, JavaException) as e:
-            return None, "Bio-Formats could not read the file: %s" % e
-
-        series = pick_series(reader, meta, title, nframes, time_in_slices)
-        if series is None:
-            return None, ("no image in the file has %d time points"
-                          % nframes)
+            return None, "Bio-Formats could not read the metadata: %s" % e
 
         # Collect DeltaT per time point, for Z=0 (or T=0 if time is in Z)
         by_channel = {}  # channel -> {time index: seconds}
@@ -471,20 +488,16 @@ def describe_intervals(times, tolerance):
         for first, last, total in blocks)
 
 
-def get_times(imp, nframes, meta_channel, time_in_slices):
+def get_times(path, nframes, meta_channel, time_in_slices):
     """
     Time of every frame: seconds from the metadata (frame 1 = 0), or the
     frame numbers 1, 2, 3, ... if the metadata has no usable time stamps.
     Returns (times, source_description, from_metadata).
     """
-    path = original_file_path(imp)
-    if not path:
-        reason = "no original file selected"
-    else:
-        times, reason = times_from_metadata(
-            path, imp.getTitle(), nframes, meta_channel, time_in_slices)
-        if times is not None:
-            return times, "metadata of " + os.path.basename(path), True
+    times, reason = times_from_metadata(path, nframes, meta_channel,
+                                        time_in_slices)
+    if times is not None:
+        return times, "metadata", True
     return ([float(n) for n in range(1, nframes + 1)],
             "frame numbers (%s)" % reason, False)
 
@@ -493,37 +506,30 @@ def get_times(imp, nframes, meta_channel, time_in_slices):
 # ROIs
 # ---------------------------------------------------------------------------
 
-def ask_yes_no(title, message, yes_label, no_label):
+def draw_roi(imp, step, label, hint, progress):
     """
-    Show a non-blocking Yes/No/Cancel dialog.
-    Returns True (yes), False (no) or None (cancel).
-    """
-    gd = NonBlockingGenericDialog(title)
-    gd.addMessage(message)
-    gd.enableYesNoCancel(yes_label, no_label)
-    gd.showDialog()
-    if gd.wasCanceled():
-        return None
-    return gd.wasOKed()
-
-
-def draw_roi(imp, step, label, hint):
-    """
-    Ask the user to draw one area ROI on imp and return a copy of it.
-    Repeats until an area ROI is drawn. Returns None if the user cancels.
+    Ask the user to draw one area ROI on imp.
+    Returns a copy of the ROI, SKIP ("Skip image") or STOP (Cancel).
+    Repeats until an area ROI is drawn.
     """
     n = len(ROI_SPECS)
     while True:
         imp.killRoi()  # start each step with an empty selection
-        gd = NonBlockingGenericDialog("ROI %d of %d: %s" % (step, n, label))
+        gd = NonBlockingGenericDialog("%s - ROI %d of %d: %s"
+                                      % (progress, step, n, label))
         gd.addMessage(
             "Draw the %s ROI: %s.\n"
             "Use a rectangle, oval, polygon or freehand tool,\n"
-            "then click OK." % (label.upper(), hint)
+            "then click OK.\n\n"
+            "Skip image: go to the next image, nothing saved for this one.\n"
+            "Cancel: stop the whole run." % (label.upper(), hint)
         )
+        gd.enableYesNoCancel("OK", "Skip image")
         gd.showDialog()  # non-blocking: you can draw while it is open
         if gd.wasCanceled():
-            return None
+            return STOP
+        if not gd.wasOKed():
+            return SKIP
 
         roi = imp.getRoi()
         if roi is not None and roi.isArea():
@@ -546,8 +552,7 @@ def make_unbleached(nucleus, bleached, include_spot):
     """
     Build the Unbleached ROI from the nucleus outline and the bleached ROI.
 
-    include_spot True  -> nucleus + bleached spot (the whole nucleus; also
-                          restores the spot in a nucleus saved without it)
+    include_spot True  -> nucleus + bleached spot (the whole nucleus)
     include_spot False -> nucleus minus the bleached spot
 
     Returns None if the two ROIs do not overlap, or if nothing is left after
@@ -570,81 +575,38 @@ def make_unbleached(nucleus, bleached, include_spot):
     return rest
 
 
-def get_three_rois(imp, rm, include_spot):
+def get_three_rois(imp, rm, include_spot, progress):
     """
-    Return the 3 ROIs [bleached, unbleached, background], or None if the
-    user cancels.
+    Ask for the 3 ROIs one by one: bleached, unbleached (from the nucleus
+    outline, see make_unbleached), background.
 
-    The unbleached ROI is built from the nucleus the user outlines, with the
-    bleached spot included or cut out (include_spot, see make_unbleached).
-    The final ROIs are put in the ROI Manager, named after ROI_SPECS, so the
-    saved _ROIs.zip has the same names and order as the CSV.
+    Returns the list of 3 ROIs, SKIP or STOP. The final ROIs are put in the
+    (emptied) ROI Manager, named after ROI_SPECS, so the saved _ROIs.zip has
+    the same names and order as the CSV.
     """
-    labels = [label for label, hint in ROI_SPECS]
-    existing = rm.getRoisAsArray()
-    count = 0 if existing is None else len(existing)
-    rois = None
-
-    if count == len(ROI_SPECS):
-        answer = ask_yes_no(
-            "Use ROIs from ROI Manager?",
-            "The ROI Manager already has %d ROIs.\n"
-            "Use them in this order?\n  %s\n"
-            "(the 2nd one %s)\n\n"
-            "'Draw new' clears the ROI Manager." % (count, "\n  ".join(
-                "%d. %s" % (i + 1, l) for i, l in enumerate(labels)),
-                "gets the bleached spot added" if include_spot
-                else "gets the bleached spot cut out"),
-            "Use them", "Draw new")
-        if answer is None:
-            return None
-        if answer:
-            bleached, nucleus, background = [r.clone() for r in existing]
-            unbleached = make_unbleached(nucleus, bleached, include_spot)
-            if unbleached is None:
-                IJ.error("ROI 2 does not overlap the bleached ROI (ROI 1)"
-                         "%s.\n" % ("" if include_spot
-                                     else ", or lies entirely inside it") +
-                         "Check the ROI order in the ROI Manager.")
-                return None
-            rois = [bleached, unbleached, background]
-
-    elif count > 0:
-        answer = ask_yes_no(
-            "Clear ROI Manager?",
-            "The ROI Manager has %d ROI(s), but this script needs exactly %d.\n"
-            "Clear it and draw the ROIs one by one?" % (count, len(ROI_SPECS)),
-            "Clear and draw", "Stop")
-        if not answer:
-            return None
-
-    if rois is None:
-        # Draw the ROIs one by one
-        rois = []
-        for step, (label, hint) in enumerate(ROI_SPECS, 1):
-            while True:
-                roi = draw_roi(imp, step, label, hint)
-                if roi is None:
-                    return None
-                if step != 2:
-                    break
-                # Step 2: the user outlined the nucleus; add or cut the spot
-                roi = make_unbleached(roi, rois[0], include_spot)
-                if roi is not None:
-                    break
-                IJ.showMessage(
-                    "Nucleus ROI does not fit",
-                    "The nucleus ROI must contain the bleached ROI%s.\n"
-                    "Please draw the whole nucleus again."
-                    % ("" if include_spot else " and be larger than it"))
-            rois.append(roi)
-
-    # Name the ROIs and put exactly these 3 in the ROI Manager
-    imp.killRoi()
     rm.reset()
-    for roi, label in zip(rois, labels):
+    rois = []
+    for step, (label, hint) in enumerate(ROI_SPECS, 1):
+        while True:
+            roi = draw_roi(imp, step, label, hint, progress)
+            if isinstance(roi, str):  # SKIP or STOP
+                imp.killRoi()
+                return roi
+            if step != 2:
+                break
+            # Step 2: the user outlined the nucleus; add or cut the spot
+            roi = make_unbleached(roi, rois[0], include_spot)
+            if roi is not None:
+                break
+            IJ.showMessage(
+                "Nucleus ROI does not fit",
+                "The nucleus ROI must contain the bleached ROI%s.\n"
+                "Please draw the whole nucleus again."
+                % ("" if include_spot else " and be larger than it"))
         roi.setName(label)
-        rm.addRoi(roi)
+        rois.append(roi)
+        rm.addRoi(roi)  # shows the finished ROIs while the next is drawn
+    imp.killRoi()
     return rois
 
 
@@ -663,13 +625,13 @@ def measure_rois(imp, rois, names, times, channel=1):
         has no frames but several slices (time stored as Z), the slices are
         treated as time points.
     rois : list of Roi
-        ROIs to measure, e.g. from the ROI Manager.
+        ROIs to measure.
     names : list of str
         Column name for each ROI, same order as rois.
     times : list of float
         Value of the Time column for each frame (see get_times).
     channel : int
-        Channel of imp to measure, counted from 1.
+        Channel to measure, counted from 1.
 
     Returns
     -------
@@ -701,17 +663,79 @@ def measure_rois(imp, rois, names, times, channel=1):
 
 
 # ---------------------------------------------------------------------------
+# One image
+# ---------------------------------------------------------------------------
+
+def process_image(path, settings, config, rm, progress):
+    """
+    Open, measure and save one image.
+    Returns "done", SKIP, STOP or an error message (str starting "error").
+    """
+    name = output_name(path)
+    output_dir = settings["output_dir"]
+    channel = settings["channel"]
+    include_spot = settings["include_bleached_spot"]
+
+    imp, reason = open_image(path)
+    if imp is None:
+        return "error: cannot open (%s)" % reason
+
+    try:
+        if channel > imp.getNChannels():
+            return "error: channel %d chosen, but the image has %d channel(s)" \
+                % (channel, imp.getNChannels())
+
+        imp.show()
+        imp.setC(channel)
+
+        # Time of every frame: metadata, or frame numbers if there is none
+        nframes, time_in_slices = get_frame_count(imp)
+        times, time_source, from_metadata = get_times(
+            path, nframes, channel - 1, time_in_slices)
+        if from_metadata:
+            IJ.log("  time from metadata: %s" % describe_intervals(
+                times, config["interval_tolerance"]))
+        else:
+            IJ.log("  no time in metadata, Time column = %s" % time_source)
+
+        # Auto brightness/contrast: changes the display only
+        imp.getProcessor().resetMinAndMax()
+        IJ.run(imp, "Enhance Contrast", "saturated=%s" % config["saturated"])
+        imp.updateAndDraw()
+
+        # The 3 ROIs, or the user's skip / stop
+        rois = get_three_rois(imp, rm, include_spot, progress)
+        if isinstance(rois, str):  # SKIP or STOP
+            rm.reset()
+            return rois
+        names = [label for label, hint in ROI_SPECS]
+
+        # Measure and save: <name>.csv, <name>_ROIs.zip, <name>_run_config.toml
+        data = measure_rois(imp, rois, names, times, channel=channel)
+        data_path = os.path.join(output_dir, name + ".csv")
+        data.save(data_path)
+
+        rm.runCommand("Save", os.path.join(output_dir, name + "_ROIs.zip"))
+        rm.reset()
+
+        save_run_config(
+            os.path.join(output_dir, name + "_run_config.toml"),
+            [("image", path),
+             ("channel", channel),
+             ("include_bleached_spot", include_spot),
+             ("saturated", config["saturated"]),
+             ("time_source", time_source)])
+        IJ.log("  saved %s" % data_path)
+        return "done"
+    finally:
+        close_image(imp)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 def main():
-    # Active image. WindowManager returns None if nothing is open
-    # (IJ.getImage() would abort with its own message instead).
-    imp = WindowManager.getCurrentImage()
-    if imp is None:
-        IJ.error("No image open.")
-        return
-
     # Defaults from the config file next to this script
     config_path = find_config()
     if config_path is None:
@@ -723,80 +747,59 @@ def main():
         IJ.error("Config file problem", str(e))
         return
 
-    # First dialog: channel and 'include bleached spot' tick
-    channel_file, include_spot = ask_settings(config)
-    if channel_file is None:
-        IJ.log("FRAP ROI: canceled, nothing saved.")
+    # Settings dialog: folders, extension, channel, ticks
+    settings = ask_settings(config)
+    if settings is None:
+        IJ.log("FRAP ROI: canceled.")
         return
 
-    # Output files are named after the file, without channel suffix/extension
-    safe_title = safe_name(imp.getTitle())
-
-    # Keep only the channel to measure
-    imp, channel, error = select_channel_image(imp, channel_file)
-    if imp is None:
-        IJ.error(error)
+    files = list_images(settings["input_dir"], settings["file_extension"])
+    if not files:
+        IJ.error("No '%s' files in:\n%s"
+                 % (settings["file_extension"] or "any", settings["input_dir"]))
         return
-    imp.getWindow().toFront()
 
-    # Time of every frame: metadata, or frame numbers if there is none
-    nframes, time_in_slices = get_frame_count(imp)
-    times, time_source, from_metadata = get_times(
-        imp, nframes, channel_file - 1, time_in_slices)
-    if from_metadata:
-        IJ.log("%s - time from %s: %s" % (
-            imp.getTitle(), time_source,
-            describe_intervals(times, config["interval_tolerance"])))
-    else:
-        IJ.log("%s - no time in metadata, Time column = %s"
-               % (imp.getTitle(), time_source))
+    IJ.log("FRAP ROI: %d image(s) in %s, channel %d, Unbleached %s the "
+           "bleached spot" % (len(files), settings["input_dir"],
+                              settings["channel"],
+                              "includes" if settings["include_bleached_spot"]
+                              else "excludes"))
 
-    # Auto brightness/contrast: changes the display only, not pixel values
-    imp.setC(channel)
-    imp.getProcessor().resetMinAndMax()
-    IJ.run(imp, "Enhance Contrast", "saturated=%s" % config["saturated"])
-    imp.updateAndDraw()
-
-    # The 3 ROIs: bleached, unbleached, background (asked one by one)
     rm = get_rm()
-    rois = get_three_rois(imp, rm, include_spot)
-    if rois is None:
-        IJ.log("FRAP ROI: canceled, nothing saved.")
-        return
-    names = [label for label, hint in ROI_SPECS]
+    counts = {"done": 0, "already": 0, SKIP: 0, "error": 0}
 
-    # Where to save the results
-    output_dir = IJ.getDirectory("Choose a directory to save data")
-    if output_dir is None:
-        IJ.error("No output directory selected!")
-        return
+    for i, path in enumerate(files, 1):
+        progress = "Image %d/%d" % (i, len(files))
+        name = output_name(path)
+        IJ.log("%s: %s" % (progress, os.path.basename(path)))
 
-    # Mean intensity over time for every ROI
-    data = measure_rois(imp, rois, names, times, channel=channel)
+        # Resume: skip images whose CSV is already in the output folder
+        if settings["skip_done"] and os.path.isfile(
+                os.path.join(settings["output_dir"], name + ".csv")):
+            IJ.log("  already measured, skipped")
+            counts["already"] += 1
+            continue
 
-    # Save results: <name>.csv
-    data_path = os.path.join(output_dir, safe_title + ".csv")
-    data.save(data_path)
+        result = process_image(path, settings, config, rm, progress)
+        if result == STOP:
+            IJ.log("  run stopped by user")
+            break
+        if result == SKIP:
+            IJ.log("  skipped by user, nothing saved")
+            counts[SKIP] += 1
+        elif result == "done":
+            counts["done"] += 1
+        else:
+            IJ.log("  " + result)
+            counts["error"] += 1
 
-    # Save ROIs: <name>_ROIs.zip, then empty the ROI Manager for the next image
-    zip_path = os.path.join(output_dir, safe_title + "_ROIs.zip")
-    rm.runCommand("Save", zip_path)
-    rm.reset()
-
-    # Save the settings used: <name>_run_config.toml
-    save_run_config(
-        os.path.join(output_dir, safe_title + "_run_config.toml"),
-        [("image", imp.getTitle()),
-         ("channel", channel_file),
-         ("include_bleached_spot", include_spot),
-         ("saturated", config["saturated"]),
-         ("interval_tolerance", config["interval_tolerance"]),
-         ("time_source", time_source)])
-
-    IJ.log("Saved %s, %s and the run config (channel %d, Unbleached %s "
-           "the bleached spot)" % (data_path, zip_path, channel_file,
-                                   "includes" if include_spot else "excludes"))
-    close_image(imp)
+    summary = ("FRAP ROI finished: %d measured, %d already measured, "
+               "%d skipped, %d could not be processed (of %d).\n"
+               "Results in: %s" % (counts["done"], counts["already"],
+                                   counts[SKIP], counts["error"], len(files),
+                                   settings["output_dir"]))
+    IJ.log(summary)
+    IJ.showMessage("FRAP ROI", summary)
 
 
 main()

@@ -1,21 +1,29 @@
 # Parameters for frap_roi.py (Fiji FRAP ROI measurement).
 # Keep this file in the same folder as frap_roi.py.
-# A copy of the values actually used is saved next to every result as
-# <image name>_run_config.toml.
+# The values below are the defaults of the settings dialog shown at the
+# start of every run; the values actually used are saved next to every
+# result as <image name>_run_config.toml.
 # All keys are required; unknown keys are rejected to catch typos.
 
+# Default file extension of the images to process in the input folder.
+# Case does not matter, the dot is optional (".czi" = "czi" = ".CZI").
+# "" = try every file in the folder (files Fiji cannot open are skipped).
+file_extension = ".czi"
+
 # Default channel to measure, counted from 1 (1 = first channel of the file).
-# Shown in the settings dialog at the start, where it can be changed per image.
-# For Bio-Formats split windows, channel 1 is the window "... - C=0",
-# channel 2 is "... - C=1", and so on.
-channel = 1
+channel = 2
 
 # Default for the dialog tick "Unbleached ROI includes the bleached spot":
 #   true  = Unbleached ROI is the whole nucleus
 #   false = Unbleached ROI is the nucleus minus the Bleached ROI
 include_bleached_spot = true
 
-# Auto brightness/contrast when the image opens (display only, pixel values
+# Default for the dialog tick "Skip images already measured":
+# an image is skipped if <image name>.csv already exists in the output
+# folder, so an interrupted run continues where it stopped.
+skip_done = true
+
+# Auto brightness/contrast when an image opens (display only, pixel values
 # are not changed): percentage of saturated pixels.
 saturated = 0.35
 
