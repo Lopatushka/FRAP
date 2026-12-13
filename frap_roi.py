@@ -8,8 +8,12 @@ channel window named "... - C=1" and closes the other channels of that file.
 Workflow
 --------
 1. Picks the channel to measure (see CHANNEL_TAG / MEASURE_CHANNEL below).
-2. Auto-adjusts brightness/contrast (display only, pixel values unchanged).
-3. Asks you to draw 3 ROIs, one at a time, in this order:
+2. Reads the time of every frame from the original microscope file's
+   metadata (see TIME_SOURCE). If the file has no time stamps, it offers to
+   use the TIME_FACTORS rules instead. The intervals found are written to
+   the Log window so you can check them.
+3. Auto-adjusts brightness/contrast (display only, pixel values unchanged).
+4. Asks you to draw 3 ROIs, one at a time, in this order:
      1. Bleached   - the region hit by the bleach laser
      2. Unbleached - you draw the WHOLE NUCLEUS. A dialog first asks whether
                      the bleached spot belongs in this ROI:
@@ -19,9 +23,9 @@ Workflow
    If the ROI Manager already holds exactly 3 ROIs (e.g. loaded from a saved
    _ROIs.zip), you can reuse them; they are taken in ROI Manager order and
    the 2nd one is adjusted the same way (spot added back or cut out).
-4. Asks for an output folder.
-5. Measures the mean intensity of every ROI in every time frame.
-6. Saves <image name>.csv (Time, Bleached, Unbleached, Background) and
+5. Asks for an output folder.
+6. Measures the mean intensity of every ROI in every time frame.
+7. Saves <image name>.csv (Time, Bleached, Unbleached, Background) and
    <image name>_ROIs.zip (the ROIs), then clears the ROI Manager and closes
    the image.
 """
@@ -31,13 +35,28 @@ from ij.plugin.frame import RoiManager
 from ij.measure import ResultsTable
 from ij.measure import Measurements
 from ij.gui import GenericDialog, NonBlockingGenericDialog, ShapeRoi
+from ij.io import OpenDialog
+from java.lang import Exception as JavaException
 import os
 
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
 
-# Time between frames, as (frame_limit, interval_in_seconds) rules.
+# Where the "Time" column comes from:
+#   "metadata" - the time stamp of each frame stored in the microscope file
+#                (read with Bio-Formats). Frame 1 is set to 0 s, the others
+#                are seconds after frame 1.
+#   "rules"    - the TIME_FACTORS rules below.
+# With "metadata", if the file has no usable time stamps, the script asks
+# whether to fall back to TIME_FACTORS.
+TIME_SOURCE = "metadata"
+
+# Two gaps between frames count as the same interval in the Log summary if
+# they differ by less than this fraction (timing jitter).
+INTERVAL_TOLERANCE = 0.2
+
+# Fallback timing: time between frames, as (frame_limit, interval_in_seconds) rules.
 # A frame n uses the interval of the first rule with n < frame_limit; that
 # interval is the gap between frame n-1 and frame n.
 # Here: frames 1-36 come every 0.659 s, frame 37 onwards every 5 s.
@@ -156,6 +175,210 @@ def frame_interval(n, time_factors):
         "(float('inf'), seconds)." % n)
 
 
+def get_frame_count(imp):
+    """
+    Return (number_of_time_points, time_in_slices).
+    time_in_slices is True when the stack has 1 frame but several Z slices,
+    i.e. the time series was stored as Z.
+    """
+    nframes = imp.getNFrames()
+    if nframes == 1 and imp.getNSlices() > 1:
+        return imp.getNSlices(), True
+    return nframes, False
+
+
+def times_from_rules(nframes, time_factors):
+    """
+    Time (s) of every frame from the TIME_FACTORS rules. Frame 1 is at the
+    first interval (e.g. 0.659 s). None as time_factors gives frame numbers.
+    Raises ValueError if the rules do not cover all frames.
+    """
+    if not time_factors:
+        return [float(n) for n in range(1, nframes + 1)]
+    frame_interval(nframes, time_factors)  # fail early if rules are incomplete
+    times = []
+    t = 0.0
+    for n in range(1, nframes + 1):
+        t += frame_interval(n, time_factors)
+        times.append(t)
+    return times
+
+
+def original_file_path(imp):
+    """
+    Path of the microscope file the image was opened from, or None.
+    Uses the file info Bio-Formats stores with the image; if that is
+    missing, asks the user to pick the file.
+    """
+    fi = imp.getOriginalFileInfo()
+    if fi is not None and fi.directory and fi.fileName:
+        path = os.path.join(fi.directory, fi.fileName)
+        if os.path.isfile(path):
+            return path
+    od = OpenDialog("Original microscope file of: " + imp.getTitle())
+    return od.getPath()  # None if canceled
+
+
+def pick_series(reader, meta, title, nframes, time_in_slices):
+    """
+    Index of the series (image) in a multi-image file that matches the open
+    image: same number of time points, and preferably a name that appears in
+    the window title. Returns None if no series has nframes time points.
+    """
+    matches = []
+    for s in range(reader.getSeriesCount()):
+        reader.setSeries(s)
+        size = reader.getSizeZ() if time_in_slices else reader.getSizeT()
+        if size == nframes:
+            matches.append(s)
+    if not matches:
+        return None
+    for s in matches:
+        name = meta.getImageName(s)
+        if name and name in title:
+            return s
+    return matches[0]
+
+
+def times_from_metadata(path, title, nframes, meta_channel, time_in_slices):
+    """
+    Read the time stamp (DeltaT) of every frame from the microscope file.
+
+    Parameters
+    ----------
+    path : str
+        Original microscope file (.czi, .lif, .nd2, ...).
+    title : str
+        Window title, used to pick the right series in multi-image files.
+    nframes : int
+        Number of time points in the open image.
+    meta_channel : int
+        Channel index in the file (from 0) whose time stamps are used.
+        Falls back to channel 0 if that channel has none.
+    time_in_slices : bool
+        True if time is stored as Z in the open image.
+
+    Returns
+    -------
+    (times, None) with times in seconds, frame 1 = 0, or
+    (None, reason) if the time stamps cannot be used.
+    """
+    # Bio-Formats ships with Fiji; imported here so the rest of the script
+    # still runs without it.
+    from loci.formats import ImageReader, MetadataTools
+    from ome.units import UNITS
+
+    meta = MetadataTools.createOMEXMLMetadata()
+    reader = ImageReader()
+    reader.setMetadataStore(meta)
+    try:
+        try:
+            reader.setId(path)
+        except (Exception, JavaException) as e:
+            return None, "Bio-Formats could not read the file: %s" % e
+
+        series = pick_series(reader, meta, title, nframes, time_in_slices)
+        if series is None:
+            return None, ("no image in the file has %d time points "
+                          "(does the open image match the file?)" % nframes)
+
+        # Collect DeltaT per time point, for Z=0 (or T=0 if time is in Z)
+        by_channel = {}  # channel -> {time index: seconds}
+        for i in range(meta.getPlaneCount(series)):
+            delta = meta.getPlaneDeltaT(series, i)
+            if delta is None:
+                continue
+            c = meta.getPlaneTheC(series, i).getValue()
+            z = meta.getPlaneTheZ(series, i).getValue()
+            t = meta.getPlaneTheT(series, i).getValue()
+            index, other = (z, t) if time_in_slices else (t, z)
+            if other != 0:
+                continue
+            try:
+                seconds = float(delta.value(UNITS.SECOND))
+            except (Exception, JavaException):
+                continue
+            by_channel.setdefault(c, {})[index] = seconds
+    finally:
+        reader.close()
+
+    if not by_channel:
+        return None, "the file has no time stamps (DeltaT) for its frames"
+    stamps = by_channel.get(meta_channel) or by_channel.get(0) \
+        or by_channel.values()[0]
+
+    missing = [i + 1 for i in range(nframes) if i not in stamps]
+    if missing:
+        return None, ("%d of %d frames have no time stamp (first: frame %d)"
+                      % (len(missing), nframes, missing[0]))
+
+    raw = [stamps[i] for i in range(nframes)]
+    for k in range(1, nframes):
+        if raw[k] < raw[k - 1]:
+            return None, ("time stamps go backwards at frame %d" % (k + 1))
+    return [t - raw[0] for t in raw], None
+
+
+def describe_intervals(times):
+    """
+    Summarise frame intervals, e.g.
+    "frames 1-36 every 0.659 s; frames 36-85 every 5.000 s".
+    Consecutive gaps within INTERVAL_TOLERANCE of each other form one block.
+    """
+    if len(times) < 2:
+        return "single frame"
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    blocks = []  # [first gap index, last gap index, sum of gaps]
+    for i, g in enumerate(gaps):
+        if blocks:
+            first, last, total = blocks[-1]
+            mean = total / (last - first + 1)
+            if abs(g - mean) <= INTERVAL_TOLERANCE * max(mean, 1e-9):
+                blocks[-1] = [first, i, total + g]
+                continue
+        blocks.append([i, i, g])
+    # gap i lies between frame i+1 and frame i+2 (1-based)
+    return "; ".join(
+        "frames %d-%d every %.3f s" % (first + 1, last + 2,
+                                         total / (last - first + 1))
+        for first, last, total in blocks)
+
+
+def get_times(imp, nframes, meta_channel, time_in_slices):
+    """
+    Time (s) of every frame, following TIME_SOURCE.
+    Returns (times, source_description), or (None, None) if the user stops.
+    """
+    if TIME_SOURCE == "metadata":
+        reason = "no file selected"
+        path = original_file_path(imp)
+        if path:
+            times, reason = times_from_metadata(
+                path, imp.getTitle(), nframes, meta_channel, time_in_slices)
+            if times is not None:
+                return times, "metadata of " + os.path.basename(path)
+
+        # No usable time stamps: offer the TIME_FACTORS rules instead
+        gd = GenericDialog("No time stamps")
+        gd.addMessage(
+            "Could not take frame times from the image metadata:\n"
+            "%s.\n\n"
+            "Use the TIME_FACTORS rules from the script instead?\n"
+            "  %s" % (reason, TIME_FACTORS))
+        gd.setOKLabel("Use TIME_FACTORS")
+        gd.showDialog()
+        if gd.wasCanceled():
+            return None, None
+
+    try:
+        times = times_from_rules(nframes, TIME_FACTORS)
+    except ValueError as e:
+        IJ.error(str(e))
+        return None, None
+    return times, ("TIME_FACTORS %s" % (TIME_FACTORS,) if TIME_FACTORS
+                   else "frame numbers")
+
+
 def ask_yes_no(title, message, yes_label, no_label):
     """
     Show a non-blocking Yes/No/Cancel dialog.
@@ -262,8 +485,9 @@ def get_three_rois(imp, rm, include_spot):
     user cancels.
 
     The unbleached ROI is built from the nucleus the user outlines, with the
-    bleached spot included or cut out (include_spot, see make_unbleached). The final ROIs are put in the ROI Manager, named after ROI_SPECS,
-    so the saved _ROIs.zip has the same names and order as the CSV.
+    bleached spot included or cut out (include_spot, see make_unbleached).
+    The final ROIs are put in the ROI Manager, named after ROI_SPECS, so the
+    saved _ROIs.zip has the same names and order as the CSV.
     """
     labels = [label for label, hint in ROI_SPECS]
     existing = rm.getRoisAsArray()
@@ -337,7 +561,7 @@ def get_three_rois(imp, rm, include_spot):
 # Measurement
 # ---------------------------------------------------------------------------
 
-def measure_rois(imp, rois, names, time_factors=None, channel=1):
+def measure_rois(imp, rois, names, times, channel=1):
     """
     Measure the mean intensity of each ROI in every time frame.
 
@@ -351,9 +575,8 @@ def measure_rois(imp, rois, names, time_factors=None, channel=1):
         ROIs to measure, e.g. from the ROI Manager.
     names : list of str
         Column name for each ROI, same order as rois.
-    time_factors : list of (frame_limit, seconds) or None
-        Frame-interval rules, see TIME_FACTORS. Frame 1 is written at the
-        first interval (e.g. 0.659 s), not at 0. None writes frame numbers.
+    times : list of float
+        Time (s) of each frame, one per time point (see get_times).
     channel : int
         Channel to measure, 1-based.
 
@@ -362,19 +585,8 @@ def measure_rois(imp, rois, names, time_factors=None, channel=1):
     ResultsTable with a "Time" column and one column per ROI, in the
     order of rois.
     """
-    nframes = imp.getNFrames()
-    time_in_slices = False
-    if nframes == 1 and imp.getNSlices() > 1:
-        # Time series stored as Z slices (no frame dimension set)
-        nframes = imp.getNSlices()
-        time_in_slices = True
-
-    # Fail before measuring if the time rules do not cover the last frame
-    if time_factors:
-        frame_interval(nframes, time_factors)
-
+    nframes, time_in_slices = get_frame_count(imp)
     rt = ResultsTable()
-    time = 0.0
 
     for n in range(1, nframes + 1):
         # setPosition(channel, slice, frame)
@@ -384,11 +596,7 @@ def measure_rois(imp, rois, names, time_factors=None, channel=1):
             imp.setPosition(channel, 1, n)
 
         rt.incrementCounter()
-        if time_factors:
-            time += frame_interval(n, time_factors)
-            rt.addValue("Time", time)
-        else:
-            rt.addValue("Time", n)
+        rt.addValue("Time", times[n - 1])
 
         for roi, name in zip(rois, names):
             imp.setRoi(roi)
@@ -423,6 +631,19 @@ def main():
         return
     imp.getWindow().toFront()
 
+    # Time of every frame (from metadata, or TIME_FACTORS as fallback).
+    # Channel index in the file, from 0: the split-window tag, or the
+    # measured channel of an unsplit image.
+    nframes, time_in_slices = get_frame_count(imp)
+    split = SPLIT_MARK in imp.getTitle()
+    meta_channel = int(CHANNEL_TAG) if split else channel - 1
+    times, time_source = get_times(imp, nframes, meta_channel, time_in_slices)
+    if times is None:
+        IJ.log("FRAP ROI: canceled, nothing saved.")
+        return
+    IJ.log("%s - time from %s: %s"
+           % (imp.getTitle(), time_source, describe_intervals(times)))
+
     # Auto brightness/contrast: changes the display only, not pixel values
     imp.setC(channel)
     imp.getProcessor().resetMinAndMax()
@@ -450,12 +671,7 @@ def main():
         return
 
     # Mean intensity over time for every ROI
-    try:
-        data = measure_rois(imp, rois, names,
-                            time_factors=TIME_FACTORS, channel=channel)
-    except ValueError as e:
-        IJ.error(str(e))
-        return
+    data = measure_rois(imp, rois, names, times, channel=channel)
 
     # Save results: <name>.csv
     data_path = os.path.join(output_dir, safe_title + ".csv")
