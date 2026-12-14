@@ -78,11 +78,17 @@ def read_cell_csv(path, column_order=ROI_NAMES):
     return out.reset_index(drop=True)
 
 
+FRAME_PARAMS = ("n_prebleach", "n_delete_initial", "n_bleach", "max_frames", "gr_points")
+
+
 def load_samples(data, column_order=ROI_NAMES):
     """Read every *.csv in the folder of every entry of `data`.
 
     `data`: list of dicts with "condition", "path" (folder of one sample) and
     optionally "replicate" (default "1"). Subfolders are not read.
+    and "n_prebleach" (frames before the bleach in that sample, required).
+    An entry can also set any other of FRAME_PARAMS; it then overrides the
+    global value for the cells of that sample.
 
     Returns (cells, skipped):
     cells   : list of dicts condition, replicate, cell, path, trace (DataFrame)
@@ -90,6 +96,10 @@ def load_samples(data, column_order=ROI_NAMES):
     """
     cells, skipped = [], []
     for item in data:
+        if "n_prebleach" not in item:
+            raise ValueError(f'sample {item.get("condition")} rep {item.get("replicate", "1")}: '
+                             f'no "n_prebleach" in its entry of data')
+        overrides = {k: item[k] for k in FRAME_PARAMS if k in item}
         folder = Path(item["path"])
         if not folder.is_dir():
             raise FileNotFoundError(f"not a folder: {folder}")
@@ -103,15 +113,16 @@ def load_samples(data, column_order=ROI_NAMES):
                 skipped.append(dict(condition=item["condition"], file=str(f), reason=str(e)))
                 continue
             cells.append(dict(condition=item["condition"], replicate=str(item.get("replicate", "1")),
-                              cell=f.stem, path=str(f), trace=trace))
+                              cell=f.stem, path=str(f), trace=trace, params=overrides))
     order = list(dict.fromkeys(item["condition"] for item in data))
     for c in cells:
         c["order"] = order
     return cells, pd.DataFrame(skipped, columns=["condition", "file", "reason"])
 
 
-def check_raw(cells, n_prebleach):
+def check_raw(cells, n_prebleach=None):
     """One row per cell: frames, time unit, mean of each ROI, and warnings.
+    Each cell uses its sample's "n_prebleach" (`n_prebleach` if it has none).
 
     Flags
     time_is_frames : Time is 1, 2, 3, ... (no time stamps): T-half is in frames
@@ -121,11 +132,14 @@ def check_raw(cells, n_prebleach):
     rows = []
     for c in cells:
         tr = c["trace"]
+        n_pre = c.get("params", {}).get("n_prebleach", n_prebleach)
+        if n_pre is None:
+            raise ValueError(f'{c["cell"]}: no "n_prebleach" for its sample')
         t = tr["Time"].to_numpy()
         frames_like = np.allclose(t, np.arange(1, len(t) + 1))
         means = tr[list(ROI_NAMES)].mean()
-        pre = tr["Bleached"].iloc[:n_prebleach].mean()
-        post = tr["Bleached"].iloc[n_prebleach] if len(tr) > n_prebleach else np.nan
+        pre = tr["Bleached"].iloc[:n_pre].mean()
+        post = tr["Bleached"].iloc[n_pre] if len(tr) > n_pre else np.nan
         flags = []
         if frames_like:
             flags.append("time_is_frames")
@@ -134,7 +148,7 @@ def check_raw(cells, n_prebleach):
         if not post < pre:
             flags.append("no_drop_after_prebleach")
         rows.append(dict(condition=c["condition"], replicate=c["replicate"], cell=c["cell"],
-                         n_frames=len(tr), time_first=t[0], time_last=t[-1],
+                         n_frames=len(tr), n_prebleach=n_pre, time_first=t[0], time_last=t[-1],
                          **{f"mean_{k}": v for k, v in means.items()},
                          flags=", ".join(flags)))
     return pd.DataFrame(rows)
@@ -299,8 +313,9 @@ def analyze_cell(trace, n_prebleach, n_delete_initial=0, n_bleach=0, max_frames=
     Returns (row, curve):
     row   : bleaching_depth, gap_ratio, nucleus_mfi, fit parameters,
             mobile_fraction, immobile_fraction, t_half, r2
-    curve : one row per frame: time, t (time from the first post-bleach
-            frame), phase (pre / bleach / post / deleted), double, fullscale,
+    curve : one row per frame: frame (1, 2, ...), frame_post (frame number
+            from the first post-bleach frame, which is 0), time, t (time from
+            the first post-bleach frame), phase (pre / bleach / post / deleted), double, fullscale,
             fit (fitted curve on the post-bleach frames)
     """
     if normalization not in ("fullscale", "double"):
@@ -326,25 +341,29 @@ def analyze_cell(trace, n_prebleach, n_delete_initial=0, n_bleach=0, max_frames=
     if np.isfinite(params[FIT_PARAMS[model][0]]):
         fit[post] = MODELS[model](t[post], *params.values())
 
-    row = dict(n_frames=len(trace), bleaching_depth=norm["bleaching_depth"],
+    row = dict(n_frames=len(trace), n_prebleach=n_prebleach, bleaching_depth=norm["bleaching_depth"],
                gap_ratio=norm["gap_ratio"], nucleus_mfi=norm["nucleus_mfi"],
                **params, mobile_fraction=mf, immobile_fraction=1 - mf,
                t_half=t_half, r2=r2, fit_ok=bool(np.isfinite(r2)))
-    curve = pd.DataFrame(dict(frame=np.arange(1, len(trace) + 1), time=time, t=t,
+    curve = pd.DataFrame(dict(frame=np.arange(1, len(trace) + 1),
+                              frame_post=np.arange(len(trace)) - post[0], time=time, t=t,
                               phase=phase, double=norm["double"],
                               fullscale=norm["fullscale"], fit=fit))
     return row, curve
 
 
 def analyze_all(cells, **params):
-    """analyze_cell for every cell. Returns (results, curves):
+    """analyze_cell for every cell. `params` are the defaults; the frame
+    settings of a sample in `data` (see load_samples), such as its
+    n_prebleach, override them.
+    Returns (results, curves):
     results : one row per cell
     curves  : one row per cell x frame (long format)
     """
     rows, curves = [], []
     for c in cells:
         try:
-            row, curve = analyze_cell(c["trace"], **params)
+            row, curve = analyze_cell(c["trace"], **{**params, **c.get("params", {})})
         except ValueError as e:
             warnings.warn(f"{c['cell']}: {e}; skipped")
             continue
@@ -405,8 +424,10 @@ def qc_table(results):
 def mean_curves(curves, kept, value="fullscale", stat="mean"):
     """Mean recovery curve of every condition.
 
-    Cells are aligned by frame (the same acquisition protocol is assumed);
-    the time of a frame is the median over the cells. With >= 2 replicates
+    Cells are aligned on the first post-bleach frame (frame_post = 0), so
+    samples with different numbers of pre-bleach frames can be combined (the
+    same frame interval is assumed); the time of a frame is the median over
+    the cells. With >= 2 replicates
     the curve is the mean of the replicate means and the band the SD between
     replicates; with one replicate, the mean of the cells and the SD between
     cells. Only cells in `kept` are used.
@@ -417,20 +438,20 @@ def mean_curves(curves, kept, value="fullscale", stat="mean"):
     sub = sub[sub["phase"].isin(["pre", "post"])]
     out = []
     for cond, g in sub.groupby("condition", observed=True):
-        n_frames = g.groupby("cell")["frame"].max()
-        if n_frames.nunique() > 1:
-            warnings.warn(f"{cond}: cells have different numbers of frames "
-                          f"({n_frames.min()}-{n_frames.max()}); frames are matched by number")
-        reps = g.groupby(["replicate", "frame"])[value].agg(stat).unstack("replicate")
-        time = g.groupby("frame")["t"].median()
-        n_cells = g.groupby("frame")["cell"].nunique()
+        n_post = g.groupby(["replicate", "cell"])["frame_post"].max() + 1
+        if n_post.nunique() > 1:
+            warnings.warn(f"{cond}: cells have different numbers of post-bleach frames "
+                          f"({n_post.min()}-{n_post.max()}); the end of the mean curve has fewer cells")
+        reps = g.groupby(["replicate", "frame_post"])[value].agg(stat).unstack("replicate")
+        time = g.groupby("frame_post")["t"].median()
+        n_cells = g.groupby("frame_post")["cell"].nunique()
         if reps.shape[1] >= 2:
             centre, spread, level = reps.mean(axis=1), reps.std(axis=1, ddof=1), "replicates"
         else:
-            cell_vals = g.groupby("frame")[value]
+            cell_vals = g.groupby("frame_post")[value]
             centre, spread, level = cell_vals.agg(stat), cell_vals.std(ddof=1), "cells"
-        out.append(pd.DataFrame(dict(condition=cond, frame=time.index, t=time.values,
-                                     phase=g.groupby("frame")["phase"].first().values,
+        out.append(pd.DataFrame(dict(condition=cond, frame_post=time.index, t=time.values,
+                                     phase=g.groupby("frame_post")["phase"].first().values,
                                      mean=centre.values, sd=spread.values,
                                      n_cells=n_cells.values, n_replicates=reps.shape[1],
                                      sd_between=level)))
@@ -1296,7 +1317,7 @@ def plot_sample_fits(curves, results, condition, replicate, normalization="fulls
     g = curves[(curves["condition"].astype(str) == str(condition)) &
                (curves["replicate"] == str(replicate)) & curves["cell"].isin(kept["cell"]) &
                curves["phase"].isin(["pre", "post"])]
-    mean = g.groupby("frame").agg(t=("t", "median"), phase=("phase", "first"),
+    mean = g.groupby("frame_post").agg(t=("t", "median"), phase=("phase", "first"),
                                   m=(normalization, "mean"), sd=(normalization, "std"))
     post_mean = mean[mean["phase"] == "post"]
     mparams, mr2 = fit_recovery(post_mean["t"].to_numpy(float), post_mean["m"].to_numpy(float), model)
