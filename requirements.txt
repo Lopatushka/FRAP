@@ -1,0 +1,15 @@
+# Python dependencies for the FRAP analysis notebook (EasyFRAP.ipynb,
+# easyfrap_utils.py).
+# Tested with Python 3.13.13.
+# frap_roi.py is a Jython script run inside Fiji, so it needs no pip packages.
+
+matplotlib==3.11.0
+numpy==2.5.4
+pandas==3.0.3
+scipy==1.17.1
+seaborn==0.13.2
+statsmodels==0.15.0
+
+# To open and run the notebook
+jupyterlab
+ipykernel
