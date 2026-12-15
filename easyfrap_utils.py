@@ -827,6 +827,8 @@ def depth_model(df, metrics, reference, depth_col="bleaching_depth", depth_ref=N
     slopes uses df = cells - parameters (estimated within samples).
     `ref_in_range` is False when depth_ref lies outside the depths of the
     condition or of the reference: the fold is then an extrapolation.
+    `sample_sd`: SD of the random sample intercepts (log scale); 0 means the
+    dishes vary no more than the replicate term already explains.
     The fits are kept in res.attrs["fits"] for `plot_depth_model`.
     """
     from statsmodels.regression.mixed_linear_model import MixedLM
@@ -859,11 +861,21 @@ def depth_model(df, metrics, reference, depth_col="bleaching_depth", depth_ref=N
         if np.linalg.matrix_rank(X.to_numpy()) < X.shape[1]:
             raise ValueError(f"{metric}: design is not estimable (a condition with < 2 depths, "
                              "or replicate IDs that don't match across conditions)")
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            fit = MixedLM(y, X, groups=groups).fit(reml=True)
-        converged = bool(fit.converged) and not any("converge" in str(w.message).lower()
-                                                     for w in caught)
+        # default optimizer first; when the sample variance sits at 0 (no extra
+        # dish-to-dish variation) the gradient optimizers stop at the boundary,
+        # derivative-free ones reach the same optimum and converge
+        model = MixedLM(y, X, groups=groups)
+        for optimizer in ("bfgs", "powell", "nm"):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                try:
+                    fit = model.fit(reml=True, method=optimizer)
+                except (np.linalg.LinAlgError, ValueError):
+                    continue
+            converged = bool(fit.converged) and not any("converge" in str(w.message).lower()
+                                                         for w in caught)
+            if converged:
+                break
         if not converged:
             warnings.warn(f"{metric}: the mixed model did not fully converge; check the results")
         p = X.shape[1]
@@ -922,7 +934,8 @@ def depth_model(df, metrics, reference, depth_col="bleaching_depth", depth_ref=N
                 p_slope_baseline=s_ref[3],
                 slope_ratio=float(tr(s[0])), slope_ci_low=float(tr(s[1])),
                 slope_ci_high=float(tr(s[2])), p_slope_raw=s[3], p_slope_adj=np.nan,
-                p_slope_any=p_any, converged=converged))
+                p_slope_any=p_any, sample_sd=float(np.sqrt(max(fit.cov_re.iloc[0, 0], 0))),
+                converged=converged))
         block = pd.DataFrame(rows[first:])
         if len(block):
             for raw, adj in (("p_raw", "p_adj"), ("p_slope_raw", "p_slope_adj")):
@@ -1696,12 +1709,14 @@ def plot_expression_scatter(df, metrics, expr_col="nucleus_mfi", names=None, lab
     return fig
 
 
-def plot_depth_model(df, res, metric, labels=None, names=None, ncols=3, height=2.8):
+def plot_depth_model(df, res, metric, labels=None, names=None, ncols=3, height=2.8,
+                     log_axis=None):
     """`metric` vs bleaching depth, one panel per condition, the reference in
     grey in every panel. Lines and bands: fit of `depth_model` (fixed effects,
     averaged over replicates) with its pointwise 95 % CI, over the depths of
     each condition. Dotted line: depth_ref, where `fold` is measured.
-    Text: fold at depth_ref and slope ratio, with their corrected p."""
+    Text: fold at depth_ref and slope ratio, with their corrected p.
+    `log_axis`: log y axis (None: when the values span more than 3x)."""
     labels = labels or {}
     fit = res.attrs["fits"][metric]
     beta, cov, ix = fit["beta"], fit["cov"], {n: i for i, n in enumerate(fit["names"])}
@@ -1712,6 +1727,10 @@ def plot_depth_model(df, res, metric, labels=None, names=None, ncols=3, height=2
     pal = condition_palette(conditions)
     rows = res[res["metric"] == metric].set_index("condition")
     others = [c for c in conditions if c != ref and c in rows.index]
+    vals = df[metric].dropna()
+    vals = vals[vals > 0]
+    if log_axis is None:   # log axis only for values spread over > 3x
+        log_axis = bool(len(vals)) and vals.max() / vals.min() > 3
 
     def line(cond, x):
         L = np.tile(fit["base"], (len(x), 1))
@@ -1744,7 +1763,7 @@ def plot_depth_model(df, res, metric, labels=None, names=None, ncols=3, height=2
             draw(ax, ref, "0.55", 0.45, 1)
             draw(ax, cond, pal[cond], 0.75, 3)
             ax.axvline(fit["depth_ref"], color="0.4", lw=0.8, ls=":", zorder=0)
-            if log:
+            if log and log_axis:
                 ax.set_yscale("log")
                 ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1, 2, 5)))
                 ax.yaxis.set_major_formatter(mpl.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
