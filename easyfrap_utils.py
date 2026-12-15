@@ -799,6 +799,147 @@ def expression_correlation(df, metrics, expr_col="nucleus_mfi"):
     return pd.DataFrame(rows)
 
 
+# ---- metric adjusted for bleaching depth (construct x depth) ----
+
+def depth_model(df, metrics, reference, depth_col="bleaching_depth", depth_ref=None,
+                step=0.1, log=True, correction="fdr_bh", alpha=0.05):
+    """Each condition vs `reference`, with the metric adjusted for bleaching depth.
+
+    Mixed model on cells, per metric:
+        log(metric) = condition + depth + condition:depth + replicate + (1 | sample)
+    depth is centred at `depth_ref` (default: median depth of all cells) and
+    counted in units of `step` (0.1). The random intercept of every sample
+    (condition x replicate) keeps the cells of one dish from counting as
+    independent replicates; the fixed replicate term removes day-to-day shifts.
+
+    Two questions per condition, each corrected over the conditions with
+    `correction` ("dunnett" is replaced by "holm"):
+      fold   : metric of the condition / reference at the same depth (depth_ref)
+               -> does the construct differ once depth is accounted for?
+      slope_ratio : (1 + depth effect of the condition) / (1 + depth effect of the
+               reference), per `step` -> does depth affect the two differently?
+    `slope` and `slope_baseline` are the fold change of the metric per `step`
+    of depth (1.10 = +10 % per 0.1 deeper bleach). `p_slope_any` tests all the
+    interactions together (Wald): does any condition have a different slope?
+
+    p for `fold` uses a t distribution with df = samples - sample-level
+    parameters (the condition effect is estimated between samples); p for the
+    slopes uses df = cells - parameters (estimated within samples).
+    `ref_in_range` is False when depth_ref lies outside the depths of the
+    condition or of the reference: the fold is then an extrapolation.
+    The fits are kept in res.attrs["fits"] for `plot_depth_model`.
+    """
+    from statsmodels.regression.mixed_linear_model import MixedLM
+
+    conditions = [c for c in df["condition"].cat.categories if (df["condition"] == c).any()]
+    if reference not in conditions:
+        raise ValueError(f"reference {reference!r} not in the data")
+    others = [c for c in conditions if c != reference]
+    k = len(others)
+    method = "holm" if correction == "dunnett" else correction   # no Dunnett for mixed models
+    rows, fits = [], {}
+    for metric in metrics:
+        d = df.dropna(subset=[metric, depth_col]).copy()
+        if log:
+            d = d[d[metric] > 0]
+        ref_depth = float(d[depth_col].median()) if depth_ref is None else float(depth_ref)
+        y = np.log(d[metric].to_numpy(float)) if log else d[metric].to_numpy(float)
+        dc = (d[depth_col].to_numpy(float) - ref_depth) / step
+        cond = d["condition"].astype(str).to_numpy()
+        rep = d["replicate"].astype(str).to_numpy()
+        reps = list(pd.unique(rep))
+        groups = pd.Series(cond).str.cat(pd.Series(rep), sep="|").to_numpy()
+
+        cols = {"Intercept": np.ones(len(y))}
+        cols.update({f"rep[{r}]": (rep == r).astype(float) for r in reps[1:]})
+        cols.update({f"cond[{c}]": (cond == c).astype(float) for c in others})
+        cols["depth"] = dc
+        cols.update({f"cond[{c}]:depth": (cond == c) * dc for c in others})
+        X = pd.DataFrame(cols)
+        if np.linalg.matrix_rank(X.to_numpy()) < X.shape[1]:
+            raise ValueError(f"{metric}: design is not estimable (a condition with < 2 depths, "
+                             "or replicate IDs that don't match across conditions)")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            fit = MixedLM(y, X, groups=groups).fit(reml=True)
+        converged = bool(fit.converged) and not any("converge" in str(w.message).lower()
+                                                     for w in caught)
+        if not converged:
+            warnings.warn(f"{metric}: the mixed model did not fully converge; check the results")
+        p = X.shape[1]
+        beta = fit.fe_params.to_numpy()
+        cov = fit.cov_params().iloc[:p, :p].to_numpy()
+        names = list(X.columns)
+        ix = {n: i for i, n in enumerate(names)}
+        n_samples = len(pd.unique(groups))
+        df_between = max(n_samples - (1 + len(reps) - 1 + k), 1)
+        df_within = max(len(y) - p - n_samples + 1, 1)
+
+        # Wald test of all interactions
+        ii = [ix[f"cond[{c}]:depth"] for c in others]
+        b_int = beta[ii]
+        try:
+            chi2 = float(b_int @ np.linalg.solve(cov[np.ix_(ii, ii)], b_int))
+            p_any = float(stats.chi2.sf(chi2, k)) if k else np.nan
+        except np.linalg.LinAlgError:
+            p_any = np.nan
+
+        def est(vec, dof):
+            e = float(vec @ beta)
+            se = float(np.sqrt(vec @ cov @ vec))
+            t = e / se if se > 0 else np.nan
+            crit = stats.t.ppf(1 - alpha / 2, dof)
+            return e, e - crit * se, e + crit * se, float(2 * stats.t.sf(abs(t), dof))
+
+        # reference level at depth_ref, averaged over the replicates
+        base = np.zeros(p)
+        base[0] = 1
+        for r in reps[1:]:
+            base[ix[f"rep[{r}]"]] = 1 / len(reps)
+        tr = np.exp if log else (lambda v: v)
+        dep = d.groupby("condition", observed=True)[depth_col].agg(["min", "max"])
+        e_slope_ref = np.zeros(p)
+        e_slope_ref[ix["depth"]] = 1
+        s_ref = est(e_slope_ref, df_within)
+        first = len(rows)
+        for c in others:
+            e_c = np.zeros(p)
+            e_c[ix[f"cond[{c}]"]] = 1
+            e_i = np.zeros(p)
+            e_i[ix[f"cond[{c}]:depth"]] = 1
+            f = est(e_c, df_between)
+            s = est(e_i, df_within)
+            slope_c = est(e_slope_ref + e_i, df_within)
+            inside = all(dep.loc[x, "min"] <= ref_depth <= dep.loc[x, "max"] for x in (c, reference))
+            rows.append(dict(
+                metric=metric, condition=c, baseline=reference,
+                n_cells=int((cond == c).sum()), n_cells_baseline=int((cond == reference).sum()),
+                depth_ref=ref_depth, ref_in_range=inside,
+                adj_mean=float(tr(base @ beta + f[0])), adj_mean_baseline=float(tr(base @ beta)),
+                fold=float(tr(f[0])), ci_low=float(tr(f[1])), ci_high=float(tr(f[2])),
+                p_raw=f[3], p_adj=np.nan,
+                slope=float(tr(slope_c[0])), slope_baseline=float(tr(s_ref[0])),
+                p_slope_baseline=s_ref[3],
+                slope_ratio=float(tr(s[0])), slope_ci_low=float(tr(s[1])),
+                slope_ci_high=float(tr(s[2])), p_slope_raw=s[3], p_slope_adj=np.nan,
+                p_slope_any=p_any, converged=converged))
+        block = pd.DataFrame(rows[first:])
+        if len(block):
+            for raw, adj in (("p_raw", "p_adj"), ("p_slope_raw", "p_slope_adj")):
+                padj = block[raw] if method is None or k == 1 else _adjust(block[raw], method)
+                for i, v in enumerate(padj):
+                    rows[first + i][adj] = float(v)
+        fits[metric] = dict(beta=beta, cov=cov, names=names, base=base, depth_ref=ref_depth,
+                            step=step, log=log, reference=reference, depth_col=depth_col,
+                            df_within=df_within, alpha=alpha)
+    res = pd.DataFrame(rows)
+    res.attrs["fits"] = fits
+    name = P_ADJUST_NAMES.get(method, method) if method is not None else "uncorrected"
+    TEST_CAPTIONS["p_adj_depth"] = (f"each condition vs {reference} at the same bleaching depth "
+                                    f"(mixed model on cells), {name}-corrected")
+    return res
+
+
 # =====================================================
 # 5. PLOTS
 # =====================================================
@@ -1551,5 +1692,76 @@ def plot_expression_scatter(df, metrics, expr_col="nucleus_mfi", names=None, lab
             ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.02), ncol=min(len(conditions), 2),
                       handletextpad=0.2, columnspacing=0.8, borderaxespad=0)
             sns.despine(ax=ax)
+        fig.tight_layout()
+    return fig
+
+
+def plot_depth_model(df, res, metric, labels=None, names=None, ncols=3, height=2.8):
+    """`metric` vs bleaching depth, one panel per condition, the reference in
+    grey in every panel. Lines and bands: fit of `depth_model` (fixed effects,
+    averaged over replicates) with its pointwise 95 % CI, over the depths of
+    each condition. Dotted line: depth_ref, where `fold` is measured.
+    Text: fold at depth_ref and slope ratio, with their corrected p."""
+    labels = labels or {}
+    fit = res.attrs["fits"][metric]
+    beta, cov, ix = fit["beta"], fit["cov"], {n: i for i, n in enumerate(fit["names"])}
+    ref, dcol, step, log = fit["reference"], fit["depth_col"], fit["step"], fit["log"]
+    crit = stats.t.ppf(1 - fit["alpha"] / 2, fit["df_within"])
+    tr = np.exp if log else (lambda v: v)
+    conditions = [c for c in df["condition"].cat.categories if (df["condition"] == c).any()]
+    pal = condition_palette(conditions)
+    rows = res[res["metric"] == metric].set_index("condition")
+    others = [c for c in conditions if c != ref and c in rows.index]
+
+    def line(cond, x):
+        L = np.tile(fit["base"], (len(x), 1))
+        dc = (x - fit["depth_ref"]) / step
+        L[:, ix["depth"]] = dc
+        if cond != ref:
+            L[:, ix[f"cond[{cond}]"]] = 1
+            L[:, ix[f"cond[{cond}]:depth"]] = dc
+        m = L @ beta
+        se = np.sqrt(np.einsum("ij,jk,ik->i", L, cov, L))
+        return tr(m), tr(m - crit * se), tr(m + crit * se)
+
+    def draw(ax, cond, colour, pts_alpha, z):
+        g = df[df["condition"] == cond][[dcol, metric]].dropna()
+        if log:
+            g = g[g[metric] > 0]
+        ax.scatter(g[dcol], g[metric], s=12, color=colour, alpha=pts_alpha, linewidths=0, zorder=z)
+        x = np.linspace(g[dcol].min(), g[dcol].max(), 100)
+        m, lo, hi = line(cond, x)
+        ax.fill_between(x, lo, hi, color=colour, alpha=0.18, linewidth=0, zorder=z)
+        ax.plot(x, m, color=colour, lw=1.8, zorder=z + 1, label=cond)
+
+    ncols = max(1, min(ncols, len(others)))
+    nrows = int(np.ceil(len(others) / ncols))
+    with plt.rc_context(STYLE):
+        fig, axes = plt.subplots(nrows, ncols, squeeze=False, sharex=True, sharey=True,
+                                 figsize=(3.0 * ncols, height * nrows))
+        for ax, cond in zip(axes.flat, others):
+            r = rows.loc[cond]
+            draw(ax, ref, "0.55", 0.45, 1)
+            draw(ax, cond, pal[cond], 0.75, 3)
+            ax.axvline(fit["depth_ref"], color="0.4", lw=0.8, ls=":", zorder=0)
+            if log:
+                ax.set_yscale("log")
+                ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1, 2, 5)))
+                ax.yaxis.set_major_formatter(mpl.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
+                ax.yaxis.set_minor_formatter(mpl.ticker.NullFormatter())
+            flag = "" if r["ref_in_range"] else " (extrapolated)"
+            ax.text(0.03, 0.97,
+                    f"at depth {fit['depth_ref']:.2f}: ×{r['fold']:.2f}, p = {r['p_adj']:.3g}{flag}\n"
+                    f"slope ratio: ×{r['slope_ratio']:.2f}, p = {r['p_slope_adj']:.3g}",
+                    transform=ax.transAxes, ha="left", va="top", fontsize=7, color="#222222")
+            ax.set_title(f"{cond} vs {ref}")
+            ax.legend(loc="lower right", handlelength=1.2)
+            sns.despine(ax=ax)
+        for ax in axes.flat[len(others):]:
+            ax.set_visible(False)
+        for ax in axes[-1]:
+            ax.set_xlabel(pretty(dcol, names))
+        for ax in axes[:, 0]:
+            ax.set_ylabel(labels.get(metric, pretty(metric, names)))
         fig.tight_layout()
     return fig
