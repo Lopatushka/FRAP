@@ -631,7 +631,8 @@ def replicate_tests(df, metrics, reference, stat="mean", correction="dunnett",
                 t=t[i], df=dof, p_raw=p[i], p_adj=p_adj[i], F=F, p_F=p_F)
     name = {"dunnett": "Dunnett-corrected", None: "uncorrected"}.get(
         correction, f"{P_ADJUST_NAMES.get(correction, correction)}-corrected")
-    TEST_CAPTIONS["p_adj"] = f"each condition vs {reference} on replicate {stat}s, {name}"
+    stat_name = stat if isinstance(stat, str) else getattr(stat, "label", getattr(stat, "__name__", "value"))
+    TEST_CAPTIONS["p_adj"] = f"each condition vs {reference} on replicate {stat_name}s, {name}"
     return pd.DataFrame(rows)
 
 
@@ -666,6 +667,123 @@ def cell_tests(df, metrics, reference, p_adjust="holm"):
     TEST_CAPTIONS["p_adj"] = (f"Mann–Whitney U on cells vs {reference}, "
                               f"{P_ADJUST_NAMES.get(p_adjust, p_adjust)}-corrected (descriptive)")
     return res
+
+
+# ---- spread between cells ----
+
+def cv(x):
+    """Coefficient of variation: SD / mean (SD with ddof=1). NaN for < 2 values."""
+    x = pd.Series(x, dtype=float).dropna()
+    return x.std(ddof=1) / x.mean() if len(x) >= 2 and x.mean() != 0 else np.nan
+cv.label = "CV"
+
+
+def qcd(x):
+    """Quartile coefficient of dispersion: (Q3 - Q1) / (Q3 + Q1). A robust CV,
+    little affected by a few outlier cells. NaN for < 4 values."""
+    x = pd.Series(x, dtype=float).dropna()
+    if len(x) < 4:
+        return np.nan
+    q1, q3 = x.quantile([0.25, 0.75])
+    return (q3 - q1) / (q3 + q1) if (q3 + q1) != 0 else np.nan
+qcd.label = "QCD"
+
+SPREAD_MEASURES = {"cv": cv, "qcd": qcd}
+
+
+def spread_table(df, metrics):
+    """Spread of the cells of every sample, one row per metric x condition x replicate:
+    n_cells, mean, median, sd, iqr, cv (SD/mean), qcd ((Q3-Q1)/(Q3+Q1))."""
+    rows = []
+    for metric in metrics:
+        sub = df.dropna(subset=[metric])
+        for (cond, rep), g in sub.groupby(["condition", "replicate"], observed=True):
+            x = g[metric].astype(float)
+            rows.append(dict(metric=metric, condition=cond, replicate=rep, n_cells=len(x),
+                             mean=x.mean(), median=x.median(),
+                             sd=x.std(ddof=1) if len(x) > 1 else np.nan,
+                             iqr=x.quantile(0.75) - x.quantile(0.25),
+                             cv=cv(x), qcd=qcd(x)))
+    res = pd.DataFrame(rows)
+    if len(res):
+        res["condition"] = pd.Categorical(res["condition"],
+                                          categories=df["condition"].cat.categories)
+    return res
+
+
+def spread_summary(spread, measure="cv"):
+    """Per metric x condition: mean and SD of the replicate spreads, and n replicates."""
+    return (spread.groupby(["metric", "condition"], observed=True, sort=False)[measure]
+                  .agg(n_rep="count", mean="mean", sd="std")
+                  .add_prefix(f"{measure}_").rename(columns={f"{measure}_n_rep": "n_rep"})
+                  .reset_index())
+
+
+def spread_tests(df, metrics, reference, measure="cv", correction="dunnett", alpha=0.05):
+    """Is the cell-to-cell spread different from `reference`? The spread
+    (`measure`: "cv" or "qcd") is computed inside every replicate and compared
+    with the same model as `replicate_tests`: log(spread) = condition +
+    replicate, n = replicates. fold = spread ratio condition / reference
+    (> 1: the condition is more heterogeneous)."""
+    res = replicate_tests(df, metrics, reference, stat=SPREAD_MEASURES[measure],
+                          correction=correction, alpha=alpha)
+    return res.rename(columns={"mean": f"{measure}", "mean_baseline": f"{measure}_baseline"})
+
+
+def plot_spread(spread, metrics, measure="cv", results=None, names=None, ncols=3, height=3.0):
+    """Spread of every replicate per condition, one panel per metric.
+
+    dots      : spread (CV or QCD) of the cells of one replicate, coloured by replicate
+    black bar : mean of the replicates; error bar = SD between replicates
+    stars     : p_adj of `results` (each condition vs the reference), above the condition
+    """
+    metrics = [m for m in metrics if m in set(spread["metric"])]
+    conditions = [c for c in spread["condition"].cat.categories if (spread["condition"] == c).any()]
+    replicates = sorted(spread["replicate"].unique(), key=str)
+    rep_pal = dict(zip(replicates, sns.color_palette("colorblind", len(replicates))))
+    ncols = min(ncols, len(metrics))
+    nrows = int(np.ceil(len(metrics) / ncols))
+    offsets = dict(zip(replicates, np.linspace(-0.15, 0.15, len(replicates))
+                       if len(replicates) > 1 else [0.0]))
+    with plt.rc_context(STYLE):
+        fig, axes = plt.subplots(nrows, ncols, squeeze=False,
+                                 figsize=(ncols * (0.9 + 0.6 * len(conditions)), nrows * height))
+        for ax, metric in zip(axes.flat, metrics):
+            sub = spread[spread["metric"] == metric]
+            top = sub[measure].max()
+            for i, cond in enumerate(conditions):
+                vals = sub[sub["condition"] == cond]
+                for _, r in vals.iterrows():
+                    ax.scatter(i + offsets[r["replicate"]], r[measure], s=45,
+                               color=rep_pal[r["replicate"]], edgecolor="black",
+                               linewidths=0.7, zorder=3)
+                v = vals[measure].dropna()
+                if len(v):
+                    ax.plot([i - 0.28, i + 0.28], [v.mean()] * 2, color="black", lw=1.6, zorder=4)
+                    if len(v) > 1:
+                        ax.errorbar(i, v.mean(), yerr=v.std(ddof=1), color="black",
+                                    capsize=4, lw=1, zorder=4)
+                if results is not None:
+                    hit = results[(results["metric"] == metric) & (results["condition"] == cond)]
+                    if len(hit) and pd.notna(hit["p_adj"].iloc[0]):
+                        ax.text(i, top * 1.08, stars(hit["p_adj"].iloc[0]), ha="center",
+                                va="bottom", fontsize=9)
+            ax.set_ylim(0, top * 1.25 if pd.notna(top) and top > 0 else 1)
+            ax.set_xticks(range(len(conditions)), conditions,
+                          rotation=45 if len(conditions) > 4 else 0,
+                          ha="right" if len(conditions) > 4 else "center")
+            ax.set_title(pretty(metric, names))
+            ax.set_ylabel(f"{SPREAD_MEASURES[measure].label} between cells")
+            sns.despine(ax=ax)
+        for ax in list(axes.flat)[len(metrics):]:
+            ax.axis("off")
+        handles = [plt.Line2D([], [], marker="o", linestyle="", markersize=6, color=c,
+                              markeredgecolor="black", label=f"Replicate {r}")
+                   for r, c in rep_pal.items()]
+        h = fig.get_figheight()
+        fig.legend(handles=handles, loc="upper center", ncol=len(handles), bbox_to_anchor=(0.5, 1))
+        fig.tight_layout(rect=(0, 0, 1, 1 - 0.35 / h), w_pad=2)
+    return fig
 
 
 def expression_correlation(df, metrics, expr_col="nucleus_mfi"):
